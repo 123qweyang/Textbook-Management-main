@@ -23,3 +23,6 @@ sql/sys_log_202609*.sql
 ## 其他 Agent 的本地数据（不属于项目）
 .claude/
 .trae/
+/memory/
+/opencode-memory/
+/CLAUDE.md
