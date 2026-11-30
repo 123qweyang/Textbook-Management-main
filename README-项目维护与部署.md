@@ -609,10 +609,43 @@ MyBatis-Plus 对自定义 `IPage` 方法会自动生成 COUNT，且会把所有 
 
 | 文件 | 用途 | 何时用 |
 |---|---|---|
-| `jeecg-boot.sql`（仓库根目录，12.8 MB） | **最初的**建库脚本（含 131 张表 + 种子数据） | 从零开始建库 |
-| `incremental_sync.sql`（仓库根目录） | 增量脚本：补 `student_bill` 的 3 个字段、创建 7 个视图、补索引等（幂等，可重复执行） | 用 `jeecg-boot.sql` 建完库后**必须执行一次** |
-| `数据库同步.sql`（仓库根目录） | 历史数据清洗：学期中文字段归一化为字典码、清脏数据、补字典项 | 仅当导入的是旧数据时需要 |
-| 生产库完整备份 `.sql` | 服务器导出的全量备份（1.43 GB 级别） | 迁移/恢复生产数据 |
+| `jeecg-boot.sql`（仓库根目录，4.6 MB） | **数据库初始化脚本**：131 张表 + 7 个视图 + JeecgBoot 框架数据（菜单/角色/字典/部门/在线表单/报表/示例）+ 管理员账号；11 张教材业务表仅结构 | **全新部署首选**：一条命令建库 |
+| `sql/jeecg-boot_noLog_20261109_151835.sql`（82 MB） | 2026-11-09 现网数据导出：130 张表结构与数据，不含 `sys_log` | 可选：恢复现有业务数据 |
+| `sql/sys_log_202609.sql`（612 MB） | `sys_log` 表结构 + 2026-09 日志数据（616 条 INSERT） | 需要日志数据时，在主库之后导入 |
+| `sql/sys_log_schema.sql`（3.6 KB） | 仅 `sys_log` 表结构，无数据 | 只需要空日志表时 |
+| `incremental_sync.sql`（仓库根目录） | 旧版初始化脚本的增量补充（补字段、视图、索引） | 新版 `jeecg-boot.sql` 已包含，**不再需要** |
+| `数据库同步.sql`（仓库根目录） | 历史数据清洗：学期中文字段归一化为字典码、清脏数据、补字典项 | 仅当导入旧数据时需要 |
+| `sql/fix_20261109_*.sql` | 2026-11 故障修复脚本（补征订、去重教材、去重征订） | 按需，执行前先跑只读预览脚本 |
+
+**全新部署流程（推荐）**：
+
+```bash
+# 在仓库根目录执行；脚本自带 CREATE DATABASE / USE
+mysql -uroot -p --default-character-set=utf8mb4 < jeecg-boot.sql
+```
+
+导入后得到：131 张表、7 个视图、JeecgBoot 框架数据（菜单/角色/字典/部门/在线表单/报表/示例）、管理员 `admin`；11 张教材业务表为空，可直接开始录入。
+
+**恢复现有业务数据（可选）**：
+
+```bash
+# 1. 建库
+mysql -uroot -p --default-character-set=utf8mb4 -e \
+  "CREATE DATABASE \`jeecg-boot\` DEFAULT CHARACTER SET utf8mb4;"
+
+# 2. 导入主库（130 张表，不含 sys_log）
+mysql -uroot -p --default-character-set=utf8mb4 jeecg-boot \
+  < sql/jeecg-boot_noLog_20261109_151835.sql
+
+# 3. 二选一：补日志表
+#    3A 只要空表
+mysql -uroot -p --default-character-set=utf8mb4 jeecg-boot < sql/sys_log_schema.sql
+#    3B 连同 2026-09 日志一起恢复
+mysql -uroot -p --default-character-set=utf8mb4 jeecg-boot < sql/sys_log_202609.sql
+```
+
+> 大文件（82 MB / 612 MB）未纳入 Git，只保留在本地 `sql/` 目录，避免仓库膨胀；换机器时从服务器或备份盘另行拷贝。
+> 11-09 的导出时间早于当日 16:11 的修复脚本，恢复后如需修复历史脏数据，按 `sql/00_README.sql` 的顺序执行 `fix_20261109_*`。
 
 **导入大 SQL 备份的正确姿势**（命令行导入 1.4 GB 文件时）：
 
@@ -646,22 +679,20 @@ mysql -uroot -p --default-character-set=utf8mb4 \
 
 ### 9.2 数据库准备
 
-```sql
--- 1. 建库（在 MySQL 客户端里执行，库名带连字符要加反引号）
-CREATE DATABASE `jeecg-boot` DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci;
-```
+仓库根目录的 `jeecg-boot.sql` 是**数据库初始化脚本**：包含 131 张表结构、7 个业务视图、JeecgBoot 框架数据（菜单、角色、权限、字典、部门、在线表单、报表、示例）以及管理员账号 `admin`；11 张教材业务表只保留结构。
 
 ```bash
-# 2. 导入初始结构（在仓库根目录执行）
-#    注意：命令行里库名直接写 jeecg-boot，不要加反引号（加了会被 shell 当成命令执行）
-mysql -uroot -p123456 --default-character-set=utf8mb4 jeecg-boot < jeecg-boot.sql
-
-# 3. 执行增量脚本，补齐字段、视图、索引
-mysql -uroot -p123456 --default-character-set=utf8mb4 jeecg-boot < incremental_sync.sql
-
-# 4.（可选）清洗历史数据
-mysql -uroot -p123456 --default-character-set=utf8mb4 jeecg-boot < 数据库同步.sql
+# 在仓库根目录执行；脚本自带 CREATE DATABASE / USE，无需提前建库
+mysql -uroot -p123456 --default-character-set=utf8mb4 < jeecg-boot.sql
 ```
+
+说明：
+
+- 管理员账号为 `admin`，初始密码见交接材料，首次登录后立即修改；
+- 新版初始化脚本已包含字段、视图与索引，**不需要再执行** `incremental_sync.sql`；
+- `数据库同步.sql` 只用于清洗旧数据，新库不需要；
+- 如需恢复现有业务数据，改用 `sql/jeecg-boot_noLog_20261109_151835.sql`（见 §8.5）；
+- ⚠️ 脚本含 `DROP TABLE`，只用于**空库初始化**，已有数据的生产库请勿直接执行。
 
 > ⚠️ **反引号的两种语境别搞混**：在 **SQL 语句里**库名必须写成 `` `jeecg-boot` ``；
 > 在 **命令行参数里**直接写 `jeecg-boot`（Linux/macOS 的 shell 中反引号是「执行命令」的意思，加了会报错）。
