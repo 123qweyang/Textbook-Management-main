@@ -19,3 +19,7 @@ derby.log
 ## large database dumps（体积过大，仅保留本地，不纳入 Git）
 sql/jeecg-boot_noLog_*.sql
 sql/sys_log_202609*.sql
+
+## 其他 Agent 的本地数据（不属于项目）
+.claude/
+.trae/
