@@ -5,6 +5,7 @@ const { createConfirm } = useMessage();
 
 enum Api {
   list = '/zbu/studentBill/list',
+  listIds = '/zbu/studentBill/listIds',
   save='/zbu/studentBill/add',
   edit='/zbu/studentBill/edit',
   deleteOne = '/zbu/studentBill/delete',
@@ -35,6 +36,12 @@ export const getImportUrl = Api.importExcel;
  */
 export const list = (params) =>
   defHttp.get({url: Api.list, params});
+
+/**
+ * 列表接口 - 仅取当前条件下的全部ID（跨页全选，轻量）
+ */
+export const listIds = (params) =>
+  defHttp.get({url: Api.listIds, params});
 
 /**
  * 删除单个

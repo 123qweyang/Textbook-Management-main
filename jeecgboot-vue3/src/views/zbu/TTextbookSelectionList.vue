@@ -1,4 +1,4 @@
-﻿<template>
+<template>
   <div>
     <!--引用表格-->
    <BasicTable @register="registerTable" :rowSelection="rowSelection">
@@ -50,7 +50,7 @@
   import { useListPage } from '/@/hooks/system/useListPage'
   import TTextbookSelectionModal from './components/TTextbookSelectionModal.vue'
   import {columns, searchFormSchema, superQuerySchema} from './TTextbookSelection.data';
-  import {list, deleteOne, batchDelete, getImportUrl,getExportUrl} from './TTextbookSelection.api';
+  import {list, deleteOne, batchDelete, getImportUrl,getExportUrl, regenerateSubscription} from './TTextbookSelection.api';
   import { downloadFile } from '/@/utils/common/renderUtils';
   import { useUserStore } from '/@/store/modules/user';
   import { useMessage } from '/@/hooks/web/useMessage';
@@ -208,6 +208,16 @@
       (selectedRowKeys.value = []) && reload();
    }
    /**
+     * 补生成征订：为这条选用下的班级学生补建缺失的征订（幂等，已存在的不重复生成）
+     */
+   async function handleRegenerateSubscription(record) {
+     // 后端把详细说明放在 result 里（defHttp 默认只返回 result），这里兼容字符串/对象两种返回
+     const res: any = await regenerateSubscription({ids: record.id});
+     const msg = typeof res === 'string' ? res : (res?.message || '补生成征订完成');
+     createMessage.success(msg, 8);
+     reload();
+   }
+   /**
       * 操作栏
       */
   function getTableAction(record){
@@ -227,6 +237,14 @@
          {
            label: '详情',
            onClick: handleDetail.bind(null, record),
+         }, {
+           label: '补生成征订',
+           popConfirm: {
+             title: '将为该选用记录下班级的学生补建缺失的征订（已存在的不会重复生成），是否继续？',
+             confirm: handleRegenerateSubscription.bind(null, record),
+             placement: 'topLeft',
+           },
+           auth: 'zbu:t_textbook_selection:edit'
          }, {
            label: '删除',
            popConfirm: {

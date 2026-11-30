@@ -2,4 +2,155 @@
 <!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
 <mapper namespace="org.jeecg.modules.demo.zbu.mapper.TReceiveMapper">
 
+  <!--
+    仅包含「当前活跃筛选条件」所必需的 JOIN，供 COUNT 与 ID 列表复用。
+    角色限定（receive_operator）作用于基表，不引入 JOIN，因此无用户筛选时 COUNT 不产生任何 JOIN。
+  -->
+  <sql id="receiveFilterJoins">
+    <if test="(q.studentNo != null and q.studentNo != '')
+              or (q.studentName != null and q.studentName != '')
+              or (q.className != null and q.className != '')">
+      LEFT JOIN t_student st ON r.receive_operator = st.id
+    </if>
+    <if test="q.className != null and q.className != ''">
+      LEFT JOIN t_class cl ON st.class_id = cl.id
+    </if>
+    <if test="(q.year != null and q.year != '')
+              or (q.semester != null and q.semester != '')
+              or (q.isbn != null and q.isbn != '')
+              or (q.textbookName != null and q.textbookName != '')
+              or (q.majorName != null and q.majorName != '')
+              or (q.collegeName != null and q.collegeName != '')">
+      LEFT JOIN t_subscription sub ON r.subscription_id = sub.id
+    </if>
+    <if test="(q.isbn != null and q.isbn != '') or (q.textbookName != null and q.textbookName != '')">
+      LEFT JOIN t_textbook tb ON sub.textbook_id = tb.id
+    </if>
+    <if test="(q.majorName != null and q.majorName != '') or (q.collegeName != null and q.collegeName != '')">
+      LEFT JOIN t_major m ON sub.major_id = m.id
+    </if>
+    <if test="q.collegeName != null and q.collegeName != ''">
+      LEFT JOIN t_college c ON m.college_id = c.id
+    </if>
+  </sql>
+
+  <!-- 完整 JOIN：数据页需要全部展示字段，排序白名单中的列也都依赖这些别名 -->
+  <sql id="receiveAllJoins">
+    LEFT JOIN t_student st ON r.receive_operator = st.id
+    LEFT JOIN t_class cl ON st.class_id = cl.id
+    LEFT JOIN t_subscription sub ON r.subscription_id = sub.id
+    LEFT JOIN t_textbook tb ON sub.textbook_id = tb.id
+    LEFT JOIN t_major m ON sub.major_id = m.id
+    LEFT JOIN t_college c ON m.college_id = c.id
+  </sql>
+
+  <!-- 过滤条件。所有值均用 #{} 参数绑定，杜绝注入 -->
+  <sql id="receiveWhere">
+    <where>
+      <!-- 角色限定：均作用于基表 -->
+      <if test="q.studentIdEquals != null and q.studentIdEquals != ''">
+        AND r.receive_operator = #{q.studentIdEquals}
+      </if>
+      <if test="q.studentIdIn != null and q.studentIdIn.size() > 0">
+        AND r.receive_operator IN
+        <foreach collection="q.studentIdIn" item="sid" open="(" separator="," close=")">#{sid}</foreach>
+      </if>
+
+      <!-- 基表字段 -->
+      <if test="q.receiveStatusList != null and q.receiveStatusList.size() > 0">
+        AND r.receive_status IN
+        <foreach collection="q.receiveStatusList" item="s" open="(" separator="," close=")">#{s}</foreach>
+      </if>
+
+      <!-- 依赖 t_student -->
+      <if test="q.studentNo != null and q.studentNo != ''">
+        AND st.student_id LIKE CONCAT('%', #{q.studentNo}, '%')
+      </if>
+      <if test="q.studentName != null and q.studentName != ''">
+        AND st.student_name LIKE CONCAT('%', #{q.studentName}, '%')
+      </if>
+
+      <!-- 依赖 t_class -->
+      <if test="q.className != null and q.className != ''">
+        AND cl.class_name LIKE CONCAT('%', #{q.className}, '%')
+      </if>
+
+      <!-- 依赖 t_subscription -->
+      <if test="q.year != null and q.year != ''">
+        AND sub.subscription_year = #{q.year}
+      </if>
+      <if test="q.semester != null and q.semester != ''">
+        AND sub.subscription_semester = #{q.semester}
+      </if>
+
+      <!-- 依赖 t_textbook -->
+      <if test="q.isbn != null and q.isbn != ''">
+        AND tb.isbn LIKE CONCAT('%', #{q.isbn}, '%')
+      </if>
+      <if test="q.textbookName != null and q.textbookName != ''">
+        AND tb.textbook_name LIKE CONCAT('%', #{q.textbookName}, '%')
+      </if>
+
+      <!-- 依赖 t_major -->
+      <if test="q.majorName != null and q.majorName != ''">
+        AND m.major_name LIKE CONCAT('%', #{q.majorName}, '%')
+      </if>
+
+      <!-- 依赖 t_college（JOIN 派生值，与展示口径一致） -->
+      <if test="q.collegeName != null and q.collegeName != ''">
+        AND c.college_name LIKE CONCAT('%', #{q.collegeName}, '%')
+      </if>
+    </where>
+  </sql>
+
+  <select id="selectReceivePage" resultType="org.jeecg.modules.demo.zbu.vo.TReceiveRowVO">
+    SELECT r.id                      AS id,
+           r.receive_operator        AS receiveOperator,
+           r.subscription_id         AS subscriptionId,
+           st.student_id             AS studentNo,
+           st.student_name           AS studentName,
+           c.college_name            AS collegeName,
+           m.major_name              AS majorName,
+           cl.class_name             AS className,
+           tb.textbook_name          AS textbookName,
+           tb.isbn                   AS isbn,
+           sub.subscription_year     AS subscriptionYear,
+           sub.subscription_semester AS subscriptionSemester,
+           r.receive_status          AS receiveStatus,
+           r.receive_time            AS receiveTime,
+           r.receive_remark          AS receiveRemark,
+           r.create_time             AS createTime,
+           r.update_time             AS updateTime
+    FROM t_receive r
+    <include refid="receiveAllJoins"/>
+    <include refid="receiveWhere"/>
+    <!--
+      tie-breaker 的排序方向必须与主排序列一致（都用 ${q.sortOrder}）：
+      InnoDB 二级索引隐含附带主键，idx_receive_time 实际等价于 (receive_time, id)。
+      反向扫描该索引得到的是 (receive_time DESC, id DESC)，若 tie-breaker 写成 id ASC，
+      方向冲突会导致优化器放弃索引、退化为全表扫描 + filesort（实测 101253 行）。
+      方向一致时可直接反向扫描索引，EXPLAIN 为 Backward index scan 且无 filesort。
+    -->
+    ORDER BY ${q.sortColumn} ${q.sortOrder}, r.id ${q.sortOrder}
+  </select>
+
+  <!--
+    ID 列表刻意不加 ORDER BY：
+    排序白名单中的列带表别名，而本查询为提速只 JOIN 活跃筛选条件所需的表，
+    若排序列所在表未被 JOIN 会报 Unknown column；且跨页全选的 ID 集合与顺序无关。
+  -->
+  <select id="selectReceiveIds" resultType="java.lang.String">
+    SELECT r.id
+    FROM t_receive r
+    <include refid="receiveFilterJoins"/>
+    <include refid="receiveWhere"/>
+  </select>
+
+  <select id="selectReceiveCount" resultType="java.lang.Long">
+    SELECT COUNT(*)
+    FROM t_receive r
+    <include refid="receiveFilterJoins"/>
+    <include refid="receiveWhere"/>
+  </select>
+
 </mapper>

@@ -104,83 +104,55 @@ const {prefix, tableContext, onExportXls} = useListPage({
         schoolYear: params.schoolYear || '',
         semester: params.semester || '',
       };
-      // 预加载全量ID用于跨页全选
-      summaryList({ ...queryParams, pageSize: 99999, pageNo: 1 }).then(allRes => {
-        allTableKeys.value = (allRes?.records || []).map((r: any, i: number) =>
-          r.id || `summary-row-${i}`
-        );
-      }).catch(() => {});
       const res = await summaryList(queryParams);
-      if (res) {
-        const rawRecords = res.records || [];
-        const formattedRecords = rawRecords.map((item, index) => {
-          return {
-            ...item,
-            id: item.id || `summary-row-${index}`,
-          };
-        });
-
-        const originalTotal = res.total || 0;
-        const pageSize = params.pageSize || 10;
-        const pageNo = params.pageNo || 1;
-        const lastDataPage = Math.ceil(originalTotal / pageSize) || 1;
-        const isLastDataPage = pageNo === lastDataPage;
-        const isExtraPage = pageNo > lastDataPage;
-
-        // 计算总计金额：需要全量数据，不能只看当前页
-        let allTotalPrice = 0;
-        if (isExtraPage) {
-          // 总计单独一页时，当前页没有数据，需要额外请求全量数据计算金额
-          try {
-            const allRes = await summaryList({ ...queryParams, pageSize: 99999, pageNo: 1 });
-            const allRecords = allRes.records || [];
-            allTotalPrice = allRecords.reduce((sum, item) => sum + (Number(item.totalDiscountPrice) || 0), 0);
-          } catch (e) {
-            allTotalPrice = 0;
-          }
-        } else {
-          // 当前页有数据时，还需要加上前面页的金额
-          if (pageNo > 1) {
-            try {
-              const prevRes = await summaryList({ ...queryParams, pageSize: 99999, pageNo: 1 });
-              const prevRecords = prevRes.records || [];
-              allTotalPrice = prevRecords.reduce((sum, item) => sum + (Number(item.totalDiscountPrice) || 0), 0);
-            } catch (e) {
-              allTotalPrice = formattedRecords.reduce((sum, item) => sum + (Number(item.totalDiscountPrice) || 0), 0);
-            }
-          } else {
-            allTotalPrice = formattedRecords.reduce((sum, item) => sum + (Number(item.totalDiscountPrice) || 0), 0);
-          }
-        }
-        totalDiscountPrice.value = allTotalPrice;
-
-        const summaryRow = {
-          id: 'summary-row-total',
-          isSummary: true,
-          studentId: '总计教材费用',
-          studentName: '',
-          collegeName: '',
-          majorName: '',
-          className: '',
-          schoolYear: '',
-          semester: '',
-          totalDiscountPrice: allTotalPrice,
-        };
-
-        if (isExtraPage) {
-          formattedRecords.length = 0;
-          formattedRecords.push(summaryRow);
-        } else if (isLastDataPage && formattedRecords.length < pageSize) {
-          formattedRecords.push(summaryRow);
-        }
-
-        tableData.value = formattedRecords;
-        return {
-          records: formattedRecords,
-          total: originalTotal + 1,
-        };
+      if (!res) {
+        return {records: [], total: 0};
       }
-      return {records: [], total: 0};
+      const rawRecords = res.records || [];
+      const originalTotal = res.total || 0;
+
+      // 总计金额由服务端聚合返回，不再全量拉取求和
+      const allTotalPrice = Number(res?.summary?.totalDiscountPrice) || 0;
+      totalDiscountPrice.value = allTotalPrice;
+
+      const formattedRecords = rawRecords.map((item, index) => {
+        return {
+          ...item,
+          id: item.id || `summary-row-${index}`,
+        };
+      });
+
+      const pageSize = params.pageSize || 10;
+      const pageNo = params.pageNo || 1;
+      const lastDataPage = Math.ceil(originalTotal / pageSize) || 1;
+      const isLastDataPage = pageNo === lastDataPage;
+      const isExtraPage = pageNo > lastDataPage;
+
+      const summaryRow = {
+        id: 'summary-row-total',
+        isSummary: true,
+        studentId: '总计教材费用',
+        studentName: '',
+        collegeName: '',
+        majorName: '',
+        className: '',
+        schoolYear: '',
+        semester: '',
+        totalDiscountPrice: allTotalPrice,
+      };
+
+      if (isExtraPage) {
+        formattedRecords.length = 0;
+        formattedRecords.push(summaryRow);
+      } else if (isLastDataPage && formattedRecords.length < pageSize) {
+        formattedRecords.push(summaryRow);
+      }
+
+      tableData.value = formattedRecords;
+      return {
+        records: formattedRecords,
+        total: originalTotal + 1,
+      };
     },
     columns,
     searchInfo: {},

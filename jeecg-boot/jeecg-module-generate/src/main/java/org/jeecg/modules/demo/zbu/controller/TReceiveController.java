@@ -12,12 +12,12 @@ import jakarta.servlet.http.HttpServletResponse;
 import org.apache.shiro.SecurityUtils;
 import org.apache.shiro.subject.Subject;
 import org.jeecg.common.api.vo.Result;
-import org.jeecg.common.system.query.QueryGenerator;
-import org.jeecg.common.system.query.QueryRuleEnum;
 import org.jeecg.common.system.vo.LoginUser;
 import org.jeecg.common.util.oConvertUtils;
 import org.jeecg.modules.demo.zbu.entity.*;
 import org.jeecg.modules.demo.zbu.service.*;
+import org.jeecg.modules.demo.zbu.vo.TReceiveQuery;
+import org.jeecg.modules.demo.zbu.vo.TReceiveRowVO;
 
 import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;
 import com.baomidou.mybatisplus.core.metadata.IPage;
@@ -40,8 +40,6 @@ import org.jeecg.common.system.base.controller.JeecgController;
 import org.jeecg.modules.demo.zbu.vo.ImportErrorExportUtil;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
-import org.springframework.jdbc.core.BeanPropertyRowMapper;
-import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.multipart.MultipartFile;
@@ -88,8 +86,6 @@ public class TReceiveController extends JeecgController<TReceive, ITReceiveServi
 	@Autowired
 	private ITClassService tClassService;
 	@Autowired
-	private JdbcTemplate jdbcTemplate;
-	@Autowired
 	private ITCollegeService tCollegeService;
 	@Autowired
 	private StudentAllBillSummaryController studentAllBillSummaryController;
@@ -103,91 +99,6 @@ public class TReceiveController extends JeecgController<TReceive, ITReceiveServi
 
 	// 操作人级锁，防止同一操作人并发同步账单导致重复创建
 	private final ConcurrentHashMap<String, Object> billSyncLocks = new ConcurrentHashMap<>();
-
-	/**
-	 * 分页列表查询
-	 *
-	 * @param tReceive
-	 * @param pageNo
-	 * @param pageSize
-	 * @param req
-	 * @return
-	 */
-	// @AutoLog(value = "领取表-分页列表查询")
-	@Operation(summary = "领取表-分页列表查询")
-	@GetMapping(value = "/list")
-	public Result<IPage<TReceive>> queryPageList(TReceive tReceive,
-												 @RequestParam(name = "pageNo", defaultValue = "1") Integer pageNo,
-												 @RequestParam(name = "pageSize", defaultValue = "10") Integer pageSize,
-												 HttpServletRequest req) {
-
-		// 1. 获取当前登录用户信息
-		LoginUser loginUser = (LoginUser) SecurityUtils.getSubject().getPrincipal();
-		if (loginUser == null) {
-			return Result.error("用户未登录，请先登录！");
-		}
-		String username = loginUser.getUsername();
-		SysUser currentUser = sysUserService.getUserByName(username);
-		if (currentUser == null) {
-			return Result.error("未查询到当前登录用户信息！");
-		}
-
-		// 2. 判断当前用户角色
-		String userRoleType = getUserRoleType(currentUser.getId());
-		log.info("【领取表查询】当前用户：{}，角色类型：{}", username, userRoleType);
-
-		// 3. 自定义查询规则（适配多选筛选）
-		Map<String, QueryRuleEnum> customeRuleMap = new HashMap<>();
-		customeRuleMap.put("receiveStatus", QueryRuleEnum.LIKE_WITH_OR);
-		QueryWrapper<TReceive> queryWrapper = QueryGenerator.initQueryWrapper(tReceive, req.getParameterMap(),
-				customeRuleMap);
-
-		// 学院模糊查询
-		String collegeName = req.getParameter("collegeName");
-		if (oConvertUtils.isNotEmpty(collegeName)) {
-			queryWrapper.inSql("receive_operator",
-					"SELECT id FROM t_student WHERE major_id IN (SELECT id FROM t_major WHERE college_id IN (SELECT id FROM t_college WHERE college_name LIKE CONCAT('%', '"
-							+ collegeName + "', '%')))");
-		}
-
-		// 4. 按角色过滤查询条件
-		switch (userRoleType) {
-			case ADMIN_ROLE_CODE:
-				// 管理员：查询所有，无需过滤
-				break;
-			case COUNSELOR_ROLE_CODE:
-				// 辅导员：查询所有学生的领取记录（可扩展：按辅导员管辖班级/专业过滤）
-				// 示例：如果辅导员关联了班级，可添加 queryWrapper.in("class_id", 管辖班级ID列表)
-				log.info("【辅导员端】查询所有学生的领取记录");
-				break;
-			case STUDENT_ROLE_CODE:
-				// 学生：仅查询自己的领取记录（receive_operator=学生表ID）
-				TStudent student = tStudentService.lambdaQuery()
-						.eq(TStudent::getUserId, currentUser.getId())
-						.one();
-				if (student != null) {
-					queryWrapper.eq("receive_operator", student.getId());
-				} else {
-					// 学生未关联学生表，返回空数据
-					Page<TReceive> emptyPage = new Page<>(pageNo, pageSize);
-					emptyPage.setRecords(new ArrayList<>());
-					emptyPage.setTotal(0);
-					return Result.OK(emptyPage);
-				}
-				break;
-			default:
-				// 未知角色：返回空数据
-				Page<TReceive> emptyPage = new Page<>(pageNo, pageSize);
-				emptyPage.setRecords(new ArrayList<>());
-				emptyPage.setTotal(0);
-				return Result.OK(emptyPage);
-		}
-
-		// 5. 执行分页查询
-		Page<TReceive> page = new Page<TReceive>(pageNo, pageSize);
-		IPage<TReceive> pageList = tReceiveService.page(page, queryWrapper);
-		return Result.OK(pageList);
-	}
 
 	/**
 	 * 添加
@@ -402,104 +313,93 @@ public class TReceiveController extends JeecgController<TReceive, ITReceiveServi
 	 */
 	@RequiresPermissions("zbu:t_receive:exportXls")
 	@RequestMapping(value = "/exportXls")
-		public void exportXls(HttpServletRequest request, HttpServletResponse response) {
-			LoginUser sysUser = (LoginUser) SecurityUtils.getSubject().getPrincipal();
-			String exporter = (sysUser != null) ? sysUser.getRealname() : "未知";
-			long startTime = System.currentTimeMillis();
-
-			// 1. 角色判断 + 构建筛选 SQL
-			Subject subject = SecurityUtils.getSubject();
-			LoginUser loginUser = (LoginUser) subject.getPrincipal();
-			String roleCodeStr = loginUser.getRoleCode();
-			boolean isAdmin = false, isCounselor = false;
-			if (roleCodeStr != null && !roleCodeStr.isEmpty()) {
-				for (String code : roleCodeStr.split(",")) {
-					if ("admin".equals(code.trim())) { isAdmin = true; break; }
-					if ("counselor".equals(code.trim())) { isCounselor = true; }
-				}
-			}
-			if (!isAdmin && "admin".equals(loginUser.getUsername())) isAdmin = true;
-
-			StringBuilder filterSql = new StringBuilder();
-			// 角色过滤
-			if (isCounselor) {
-				TCounselor counselor = tCounselorService.lambdaQuery().eq(TCounselor::getUserId, loginUser.getId()).one();
-				if (counselor != null) {
-					List<String> sids = tStudentService.lambdaQuery()
-						.in(TStudent::getClassId, tClassService.lambdaQuery().eq(TClass::getCounselorId, counselor.getId()).list()
-						.stream().map(TClass::getId).toList()).list().stream().map(TStudent::getId).toList();
-					filterSql.append(sids.isEmpty() ? " AND 1=0" : " AND r.receive_operator IN ('" + String.join("','", sids) + "')");
-				}
-			} else if (!isAdmin) {
-				TStudent student = tStudentService.lambdaQuery().eq(TStudent::getStudentId, loginUser.getUsername()).one();
-				filterSql.append(student != null ? " AND r.receive_operator = '" + student.getId() + "'" : " AND 1=0");
-			}
-			// 筛选条件
-			addParamFilter(request, filterSql, "subscriptionYear", "r.subscription_id IN (SELECT id FROM t_subscription WHERE subscription_year = '", "')");
-			addParamFilter(request, filterSql, "subscriptionSemester", "r.subscription_id IN (SELECT id FROM t_subscription WHERE subscription_semester = '", "')");
-			addParamLikeFilter(request, filterSql, "receiveStatus", "r.receive_status");
-			addParamLikeFilter(request, filterSql, "textbookName", "r.subscription_id IN (SELECT s.id FROM t_subscription s JOIN t_textbook t ON s.textbook_id=t.id WHERE t.textbook_name LIKE '%')");
-			addParamLikeFilter(request, filterSql, "studentNo", "r.receive_operator IN (SELECT id FROM t_student WHERE student_id LIKE '%')");
-			addParamLikeFilter(request, filterSql, "studentName", "r.receive_operator IN (SELECT id FROM t_student WHERE student_name LIKE '%')");
-			addParamLikeFilter(request, filterSql, "collegeName", "r.college_name");
-			addParamLikeFilter(request, filterSql, "majorName", "r.subscription_id IN (SELECT s.id FROM t_subscription s JOIN t_major m ON s.major_id=m.id WHERE m.major_name LIKE '%')");
-			addParamLikeFilter(request, filterSql, "className", "r.receive_operator IN (SELECT st.id FROM t_student st JOIN t_class cl ON st.class_id=cl.id WHERE cl.class_name LIKE '%')");
-
-			// 2. JOIN 查询（一次性拿到所有显示字段，无 N+1）
-			String baseFrom = " FROM t_receive r"
-				+ " LEFT JOIN t_student st ON r.receive_operator = st.id"
-				+ " LEFT JOIN t_subscription s ON r.subscription_id = s.id"
-				+ " LEFT JOIN t_textbook tb ON s.textbook_id = tb.id"
-				+ " WHERE 1=1" + filterSql.toString();
-
-			long totalCount = jdbcTemplate.queryForObject("SELECT COUNT(*)" + baseFrom, Long.class);
-			log.info("导出领取表：共 {} 条，导出人：{}", totalCount, exporter);
-			if (totalCount == 0) { writeJson(response, "没有符合条件的数据可导出"); return; }
-
-			// 3. 流式导出
-			try {
-				String fileName = java.net.URLEncoder.encode("领取表_" + exporter + "_" + new java.text.SimpleDateFormat("yyyyMMddHHmmss").format(new java.util.Date()), "UTF-8") + ".xlsx";
-				response.setContentType("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
-				response.setCharacterEncoding("UTF-8");
-				response.setHeader("Content-Disposition", "attachment; filename=\"" + fileName + "\"");
-
-				org.apache.poi.xssf.streaming.SXSSFWorkbook wb = new org.apache.poi.xssf.streaming.SXSSFWorkbook(100);
-				org.apache.poi.ss.usermodel.Sheet sheet = wb.createSheet("领取表");
-				String[] headers = {"学号","学生姓名","教材名称","领取状态","征订学年","征订学期","领取时间","领取备注","学院"};
-				org.apache.poi.ss.usermodel.Row hr = sheet.createRow(0);
-				org.apache.poi.ss.usermodel.CellStyle hs = wb.createCellStyle();
-				org.apache.poi.ss.usermodel.Font hf = wb.createFont(); hf.setBold(true); hs.setFont(hf);
-				for (int i = 0; i < headers.length; i++) { org.apache.poi.ss.usermodel.Cell c = hr.createCell(i); c.setCellValue(headers[i]); c.setCellStyle(hs); }
-
-				String dataSql = "SELECT st.student_id AS studentNo, st.student_name AS studentName,"
-					+ " tb.textbook_name AS textbookName, r.receive_status AS receiveStatus,"
-					+ " s.subscription_year AS subscriptionYear, s.subscription_semester AS subscriptionSemester,"
-					+ " r.receive_time AS receiveTime, r.receive_remark AS receiveRemark, r.college_name AS collegeName"
-					+ baseFrom + " ORDER BY r.create_time DESC";
-				int batchSize = 5000, rowIdx = 1;
-				for (int off = 0; off < totalCount; off += batchSize) {
-					for (Map<String, Object> row : jdbcTemplate.queryForList(dataSql + " LIMIT " + batchSize + " OFFSET " + off)) {
-						org.apache.poi.ss.usermodel.Row er = sheet.createRow(rowIdx++);
-						er.createCell(0).setCellValue(str(row.get("studentNo")));
-						er.createCell(1).setCellValue(str(row.get("studentName")));
-						er.createCell(2).setCellValue(str(row.get("textbookName")));
-						er.createCell(3).setCellValue(str(row.get("receiveStatus")));
-						er.createCell(4).setCellValue(str(row.get("subscriptionYear")));
-						String sem = str(row.get("subscriptionSemester"));
-						if ("1".equals(sem)||"一".equals(sem)||"第一学期".equals(sem)) sem="第一学期"; else if ("2".equals(sem)||"二".equals(sem)||"第二学期".equals(sem)) sem="第二学期";
-						er.createCell(5).setCellValue(sem);
-						Object rt = row.get("receiveTime"); er.createCell(6).setCellValue(rt!=null?rt.toString():"");
-						er.createCell(7).setCellValue(str(row.get("receiveRemark")));
-						er.createCell(8).setCellValue(str(row.get("collegeName")));
-					}
-					log.info("领取表导出进度：{}/{}", rowIdx-1, totalCount);
-				}
-				((org.apache.poi.xssf.streaming.SXSSFSheet)sheet).trackAllColumnsForAutoSizing();
-				for (int i = 0; i < headers.length; i++) { sheet.autoSizeColumn(i); sheet.setColumnWidth(i, Math.min(sheet.getColumnWidth(i), 6000)); }
-				wb.write(response.getOutputStream()); wb.dispose(); wb.close();
-				log.info("领取表导出完成：{} 条，耗时 {} 秒", totalCount, (System.currentTimeMillis()-startTime)/1000.0);
-			} catch (Exception e) { log.error("导出领取表失败", e); writeJson(response, "导出失败：" + e.getMessage()); }
+	public void exportXls(HttpServletRequest request, HttpServletResponse response) {
+		LoginUser loginUser = (LoginUser) SecurityUtils.getSubject().getPrincipal();
+		if (loginUser == null) {
+			writeJson(response, "用户未登录，请先登录！");
+			return;
 		}
+		String exporter = oConvertUtils.isNotEmpty(loginUser.getRealname()) ? loginUser.getRealname() : "未知";
+		long startTime = System.currentTimeMillis();
+
+		// 1. 筛选条件与列表页共用同一套构造（参数名一致），全部 #{} 参数绑定，无注入
+		boolean[] roles = resolveRoles(loginUser);
+		TReceiveQuery q = buildQuery(request);
+		if (applyRoleFilter(loginUser, q, roles[0], roles[1])) {
+			writeJson(response, "没有符合条件的数据可导出");
+			return;
+		}
+
+		long totalCount = tReceiveService.countReceive(q);
+		log.info("导出领取表：共 {} 条，导出人：{}", totalCount, exporter);
+		if (totalCount == 0) {
+			writeJson(response, "没有符合条件的数据可导出");
+			return;
+		}
+
+		// 2. 流式导出（按页批量取数，避免一次性把全部记录载入内存）
+		int batchSize = 5000;
+		try {
+			String fileName = java.net.URLEncoder.encode("领取表_" + exporter + "_"
+					+ new java.text.SimpleDateFormat("yyyyMMddHHmmss").format(new java.util.Date()), "UTF-8") + ".xlsx";
+			response.setContentType("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
+			response.setCharacterEncoding("UTF-8");
+			response.setHeader("Content-Disposition", "attachment; filename=\"" + fileName + "\"");
+
+			org.apache.poi.xssf.streaming.SXSSFWorkbook wb = new org.apache.poi.xssf.streaming.SXSSFWorkbook(100);
+			org.apache.poi.ss.usermodel.Sheet sheet = wb.createSheet("领取表");
+			String[] headers = { "学号", "学生姓名", "教材名称", "领取状态", "征订学年", "征订学期", "领取时间", "领取备注", "学院" };
+			org.apache.poi.ss.usermodel.Row hr = sheet.createRow(0);
+			org.apache.poi.ss.usermodel.CellStyle hs = wb.createCellStyle();
+			org.apache.poi.ss.usermodel.Font hf = wb.createFont();
+			hf.setBold(true);
+			hs.setFont(hf);
+			for (int i = 0; i < headers.length; i++) {
+				org.apache.poi.ss.usermodel.Cell c = hr.createCell(i);
+				c.setCellValue(headers[i]);
+				c.setCellStyle(hs);
+			}
+
+			java.text.SimpleDateFormat sdf = new java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss");
+			int rowIdx = 1;
+			long pages = (totalCount + batchSize - 1) / batchSize;
+			for (long pageNo = 1; pageNo <= pages; pageNo++) {
+				Page<TReceiveRowVO> p = new Page<>(pageNo, batchSize);
+				// 关闭自动 COUNT，避免每批次都多跑一次计数查询
+				p.setSearchCount(false);
+				List<TReceiveRowVO> rows = tReceiveService.pageReceive(p, q).getRecords();
+				if (rows.isEmpty()) {
+					break;
+				}
+				normalizeForDisplay(rows);
+				for (TReceiveRowVO row : rows) {
+					org.apache.poi.ss.usermodel.Row er = sheet.createRow(rowIdx++);
+					er.createCell(0).setCellValue(str(row.getStudentNo()));
+					er.createCell(1).setCellValue(str(row.getStudentName()));
+					er.createCell(2).setCellValue(str(row.getTextbookName()));
+					er.createCell(3).setCellValue(str(row.getReceiveStatus()));
+					er.createCell(4).setCellValue(str(row.getSubscriptionYear()));
+					er.createCell(5).setCellValue(str(row.getSubscriptionSemester()));
+					er.createCell(6).setCellValue(row.getReceiveTime() != null ? sdf.format(row.getReceiveTime()) : "");
+					er.createCell(7).setCellValue(str(row.getReceiveRemark()));
+					er.createCell(8).setCellValue(str(row.getCollegeName()));
+				}
+				log.info("领取表导出进度：{}/{}", rowIdx - 1, totalCount);
+			}
+			((org.apache.poi.xssf.streaming.SXSSFSheet) sheet).trackAllColumnsForAutoSizing();
+			for (int i = 0; i < headers.length; i++) {
+				sheet.autoSizeColumn(i);
+				sheet.setColumnWidth(i, Math.min(sheet.getColumnWidth(i), 6000));
+			}
+			wb.write(response.getOutputStream());
+			wb.dispose();
+			wb.close();
+			log.info("领取表导出完成：{} 条，耗时 {} 秒", totalCount, (System.currentTimeMillis() - startTime) / 1000.0);
+		} catch (Exception e) {
+			log.error("导出领取表失败", e);
+			writeJson(response, "导出失败：" + e.getMessage());
+		}
+	}
 
 	/**
 	 * 通过excel导入数据
@@ -618,6 +518,16 @@ public class TReceiveController extends JeecgController<TReceive, ITReceiveServi
 			// 4. 构建更新条件（按角色过滤）
 			QueryWrapper<TReceive> updateWrapper = new QueryWrapper<>();
 			updateWrapper.in("id", ids);
+			// 仅更新「当前状态与目标状态相反」的记录：
+			// 前端改为服务端分页后，无法再依赖全量数据预筛状态，必须在此限定，
+			// 否则已领取的记录会被重复更新（receive_time 被刷新并重复触发账单同步）。
+			if ("1".equals(receiveStatus)) {
+				// 目标：已领取 -> 只更新当前为未领取的记录（兼容字典码 '0' 与中文）
+				updateWrapper.in("receive_status", Arrays.asList("0", "未领取"));
+			} else if ("0".equals(receiveStatus)) {
+				// 目标：未领取 -> 只更新当前为已领取的记录（兼容字典码 '1' 与中文）
+				updateWrapper.in("receive_status", Arrays.asList("1", "已领取"));
+			}
 			// 学生仅能修改自己的记录
 			if (STUDENT_ROLE_CODE.equals(userRoleType)) {
 				TStudent student = tStudentService.lambdaQuery()
@@ -882,12 +792,157 @@ public class TReceiveController extends JeecgController<TReceive, ITReceiveServi
 		return "";
 	}
 
+	/** 排序字段白名单：前端 column -> 数据库列（防注入） */
+	private static final Map<String, String> SORT_COLUMN_MAP = Map.ofEntries(
+			Map.entry("studentNo", "st.student_id"),
+			Map.entry("studentName", "st.student_name"),
+			Map.entry("collegeName", "c.college_name"),
+			Map.entry("majorName", "m.major_name"),
+			Map.entry("className", "cl.class_name"),
+			Map.entry("textbookName", "tb.textbook_name"),
+			Map.entry("isbn", "tb.isbn"),
+			Map.entry("subscriptionYear", "sub.subscription_year"),
+			Map.entry("subscriptionSemester", "sub.subscription_semester"),
+			Map.entry("receiveStatus", "r.receive_status"),
+			Map.entry("receiveTime", "r.receive_time"),
+			Map.entry("createTime", "r.create_time"));
+
+	/**
+	 * 状态值归一化：把「字典码 or 中文」统一成候选值集合，兼容存量双格式。
+	 * 例：已领取 -> ["1","已领取"]；未领取 -> ["0","未领取"]。
+	 */
+	private List<String> normalizeStatus(String val, String yesText, String noText) {
+		if (oConvertUtils.isEmpty(val)) {
+			return null;
+		}
+		String v = val.trim();
+		if ("1".equals(v) || yesText.equals(v)) {
+			return Arrays.asList("1", yesText);
+		}
+		if ("0".equals(v) || noText.equals(v)) {
+			return Arrays.asList("0", noText);
+		}
+		return Collections.singletonList(v);
+	}
+
+	/** 组装查询条件（分页接口、ID 接口、导出共用） */
+	private TReceiveQuery buildQuery(HttpServletRequest req) {
+		TReceiveQuery q = new TReceiveQuery();
+		q.setStudentNo(req.getParameter("studentNo"));
+		q.setStudentName(req.getParameter("studentName"));
+		q.setCollegeName(req.getParameter("collegeName"));
+		q.setMajorName(req.getParameter("majorName"));
+		q.setClassName(req.getParameter("className"));
+		q.setIsbn(req.getParameter("isbn"));
+		q.setTextbookName(req.getParameter("textbookName"));
+		q.setYear(req.getParameter("subscriptionYear"));
+		q.setSemester(req.getParameter("subscriptionSemester"));
+		q.setReceiveStatusList(normalizeStatus(req.getParameter("receiveStatus"), "已领取", "未领取"));
+		String column = req.getParameter("column");
+		q.setSortColumn(SORT_COLUMN_MAP.getOrDefault(column, "r.receive_time"));
+		q.setSortOrder("asc".equalsIgnoreCase(req.getParameter("order")) ? "ASC" : "DESC");
+		return q;
+	}
+
+	/** 解析角色（兼容多角色逗号分隔；管理员用户名兜底）。返回 [isAdmin, isCounselor] */
+	private boolean[] resolveRoles(LoginUser loginUser) {
+		boolean isAdmin = false;
+		boolean isCounselor = false;
+		String roleCodeStr = loginUser.getRoleCode();
+		if (roleCodeStr != null && !roleCodeStr.isEmpty()) {
+			for (String code : roleCodeStr.split(",")) {
+				String c = code.trim();
+				if ("admin".equals(c)) {
+					isAdmin = true;
+					break;
+				}
+				if ("counselor".equals(c)) {
+					isCounselor = true;
+				}
+			}
+		}
+		if (!isAdmin && "admin".equals(loginUser.getUsername())) {
+			isAdmin = true;
+		}
+		return new boolean[] { isAdmin, isCounselor };
+	}
+
+	/**
+	 * 角色数据范围限定（全部作用于基表 r.receive_operator，不引入 JOIN）。
+	 *
+	 * @return true 表示该角色可见数据为空集，调用方应直接返回空结果
+	 */
+	private boolean applyRoleFilter(LoginUser loginUser, TReceiveQuery q, boolean isAdmin, boolean isCounselor) {
+		if (isAdmin) {
+			return false;
+		}
+		if (isCounselor) {
+			TCounselor counselor = tCounselorService
+					.getOne(new QueryWrapper<TCounselor>().eq("user_id", loginUser.getId()));
+			if (counselor == null) {
+				return true;
+			}
+			List<String> classIds = tClassService
+					.list(new QueryWrapper<TClass>().eq("counselor_id", counselor.getId()))
+					.stream().map(TClass::getId).collect(Collectors.toList());
+			if (classIds.isEmpty()) {
+				return true;
+			}
+			List<String> studentIds = tStudentService
+					.list(new QueryWrapper<TStudent>().in("class_id", classIds))
+					.stream().map(TStudent::getId).collect(Collectors.toList());
+			if (studentIds.isEmpty()) {
+				return true;
+			}
+			q.setStudentIdIn(studentIds);
+			return false;
+		}
+		// 学生：仅看本人
+		TStudent student = tStudentService
+				.getOne(new QueryWrapper<TStudent>().eq("student_id", loginUser.getUsername()));
+		if (student == null) {
+			return true;
+		}
+		q.setStudentIdEquals(student.getId());
+		return false;
+	}
+
+	/** 构建分页结果（与改造前 getMyReceive 的返回结构保持一致） */
+	private Result<Map<String, Object>> mapResult(List<TReceiveRowVO> records, long total, int pageNo, int pageSize) {
+		Map<String, Object> result = new HashMap<>();
+		result.put("records", records);
+		result.put("total", total);
+		result.put("pageNo", pageNo);
+		result.put("pageSize", pageSize);
+		return Result.OK(result);
+	}
+
+	/** 状态与学期的展示归一化（保持改造前的展示口径） */
+	private void normalizeForDisplay(List<TReceiveRowVO> records) {
+		for (TReceiveRowVO r : records) {
+			String s = r.getReceiveStatus();
+			r.setReceiveStatus(("1".equals(s) || "已领取".equals(s)) ? "已领取" : "未领取");
+			String sem = r.getSubscriptionSemester();
+			if (sem != null) {
+				String t = sem.trim();
+				if ("1".equals(t) || "一".equals(t) || "第一学期".equals(t)) {
+					r.setSubscriptionSemester("第一学期");
+				} else if ("2".equals(t) || "二".equals(t) || "第二学期".equals(t)) {
+					r.setSubscriptionSemester("第二学期");
+				}
+			}
+		}
+	}
+
 	@AutoLog(value = "领取表-获取我的领取记录")
-	@Operation(summary = "获取当前登录用户的领取记录", description = "管理员查所有、辅导员查管理班级、学生查自己")
+	@Operation(summary = "获取当前登录用户的领取记录", description = "管理员查所有、辅导员查管理班级、学生查自己；服务端分页/筛选/排序")
 	@GetMapping(value = "/getMyReceive")
-	public Result<List<Map<String, Object>>> getMyReceive(HttpServletRequest request) {
+	public Result<Map<String, Object>> getMyReceive(
+			@RequestParam(name = "pageNo", defaultValue = "1") Integer pageNo,
+			@RequestParam(name = "pageSize", defaultValue = "10") Integer pageSize,
+			HttpServletRequest request) {
 		try {
-			// 1. 获取当前登录用户（和征订表完全一致）
+			// 1. 获取当前登录用户
 			Subject subject = SecurityUtils.getSubject();
 			if (subject == null || !subject.isAuthenticated()) {
 				log.warn("用户未登录，无法获取领取记录");
@@ -899,157 +954,50 @@ public class TReceiveController extends JeecgController<TReceive, ITReceiveServi
 				return Result.error("未获取到当前登录用户信息");
 			}
 
-			log.info("当前登录用户: {}，角色码: {}", loginUser.getUsername(), loginUser.getRoleCode());
+			boolean[] roles = resolveRoles(loginUser);
+			boolean isAdmin = roles[0];
+			boolean isCounselor = roles[1];
 
-			// 2. 解析角色编码，判断用户类型（兼容多角色逗号分隔，和征订表一致）
-			String roleCodeStr = loginUser.getRoleCode();
-			boolean isAdmin = false;
-			boolean isCounselor = false;
-			if (roleCodeStr != null && !roleCodeStr.isEmpty()) {
-				String[] roleCodes = roleCodeStr.split(",");
-				for (String code : roleCodes) {
-					code = code.trim();
-					if ("admin".equals(code)) {
-						isAdmin = true;
-						break; // 管理员优先级最高
-					}
-					if ("counselor".equals(code)) {
-						isCounselor = true;
-					}
-				}
-			}
-			// 管理员用户名兜底判断（和征订表一致）
-			if (!isAdmin && "admin".equals(loginUser.getUsername())) {
-				isAdmin = true;
+			// 2. 组装筛选条件 + 角色数据范围（筛选全部下推 SQL，不再拉全量后内存过滤）
+			TReceiveQuery q = buildQuery(request);
+			if (applyRoleFilter(loginUser, q, isAdmin, isCounselor)) {
+				return mapResult(Collections.<TReceiveRowVO>emptyList(), 0L, pageNo, pageSize);
 			}
 
-			List<Map<String, Object>> receiveList = new ArrayList<>();
-			if (isAdmin) {
-				// 管理员：查询所有领取记录（使用视图）
-				receiveList = jdbcTemplate
-						.queryForList("SELECT * FROM v_receive_with_details ORDER BY receiveTime DESC");
-				log.info("管理员模式，查询到{}条领取记录", receiveList.size());
-			} else if (isCounselor) {
-				// ========== 辅导员逻辑（完全仿照征订表） ==========
-				// 步骤1：通过sys_user.id查询辅导员信息
-				QueryWrapper<TCounselor> counselorWrapper = new QueryWrapper<>();
-				counselorWrapper.eq("user_id", loginUser.getId()); // t_counselor的userId关联sys_user.id
-				TCounselor counselor = tCounselorService.getOne(counselorWrapper);
-				if (counselor == null) {
-					log.warn("当前登录用户未关联辅导员信息，用户ID: {}", loginUser.getId());
-					return Result.error("当前登录用户未关联辅导员信息");
-				}
+			// 3. 分页查询
+			Page<TReceiveRowVO> page = new Page<>(pageNo, pageSize);
+			IPage<TReceiveRowVO> pageList = tReceiveService.pageReceive(page, q);
+			normalizeForDisplay(pageList.getRecords());
 
-				// 步骤2：查询该辅导员管理的所有班级
-				QueryWrapper<TClass> classWrapper = new QueryWrapper<>();
-				classWrapper.eq("counselor_id", counselor.getId()); // t_class的counselorId关联t_counselor.id
-				List<TClass> classList = tClassService.list(classWrapper);
-				if (classList.isEmpty()) {
-					log.info("辅导员{}暂无管理的班级，无领取记录", counselor.getCounselorName());
-					return Result.OK("你暂无管理的班级，无领取记录", receiveList);
-				}
-				// 提取班级ID列表
-				List<String> classIds = classList.stream().map(TClass::getId).collect(Collectors.toList());
-
-				// 步骤3：查询这些班级下的所有学生
-				QueryWrapper<TStudent> studentWrapper = new QueryWrapper<>();
-				studentWrapper.in("class_id", classIds); // t_student的classId关联t_class.id
-				List<TStudent> studentList = tStudentService.list(studentWrapper);
-				if (studentList.isEmpty()) {
-					log.info("辅导员{}管理的班级暂无学生，无领取记录", counselor.getCounselorName());
-					return Result.OK("你管理的班级暂无学生，无领取记录", receiveList);
-				}
-				// 提取学生ID列表（t_receive的receive_operator关联t_student.id）
-				List<String> studentIds = studentList.stream().map(TStudent::getId).collect(Collectors.toList());
-
-				// 步骤4：查询这些学生的所有领取记录（使用视图）
-				String studentIdInClause = String.join(",",
-						studentIds.stream().map(id -> "'" + id + "'").collect(Collectors.toList()));
-				receiveList = jdbcTemplate
-						.queryForList("SELECT * FROM v_receive_with_details WHERE receiveOperator IN ("
-								+ studentIdInClause + ") ORDER BY receiveTime DESC");
-				log.info("辅导员{}模式，查询到管理班级下{}条领取记录", counselor.getCounselorName(), receiveList.size());
-			} else {
-				// ========== 学生逻辑（仿照征订表，替换为领取表字段） ==========
-				String username = loginUser.getUsername();
-				if (username == null || username.isEmpty()) {
-					log.warn("当前登录用户无用户名（学号）信息");
-					return Result.error("当前登录用户无用户名（学号）信息");
-				}
-
-				// 通过学号查询学生信息
-				QueryWrapper<TStudent> studentWrapper = new QueryWrapper<>();
-				studentWrapper.eq("student_id", username);
-				TStudent student = tStudentService.getOne(studentWrapper);
-				if (student == null) {
-					log.warn("当前登录用户未关联学生信息，用户名: {}", username);
-					return Result.error("当前登录用户未关联学生信息，用户名: " + username);
-				}
-
-				// 查询该学生的领取记录（receive_operator=学生id）（使用视图）
-				receiveList = jdbcTemplate.queryForList(
-						"SELECT * FROM v_receive_with_details WHERE receiveOperator = ? ORDER BY receiveTime DESC",
-						student.getId());
-				log.info("学生模式，查询到{}条领取记录", receiveList.size());
-			}
-
-		// 征订学年和学期已由视图提供，用于筛选
-
-			// 征订学年和学期筛选（基于原始字典码）
-			String reqYear = request.getParameter("subscriptionYear");
-			String reqSemester = request.getParameter("subscriptionSemester");
-			if (oConvertUtils.isNotEmpty(reqYear) || oConvertUtils.isNotEmpty(reqSemester)) {
-				receiveList.removeIf(record -> {
-					if (oConvertUtils.isNotEmpty(reqYear)) {
-						Object yearObj = record.get("subscriptionYear");
-						if (yearObj == null || !reqYear.equals(yearObj.toString())) {
-							return true;
-						}
-					}
-					if (oConvertUtils.isNotEmpty(reqSemester)) {
-						Object semObj = record.get("subscriptionSemester");
-						if (semObj == null || !reqSemester.equals(semObj.toString())) {
-							return true;
-						}
-					}
-					return false;
-				});
-			}
-		// 征订学期归一化为显示文字（筛选后执行）
-			for (Map<String, Object> record : receiveList) {
-				Object semObj = record.get("subscriptionSemester");
-				if (semObj != null) {
-					String s = semObj.toString().trim();
-					if ("1".equals(s) || "一".equals(s) || "第一学期".equals(s)) {
-						record.put("subscriptionSemester", "第一学期");
-					} else if ("2".equals(s) || "二".equals(s) || "第二学期".equals(s)) {
-						record.put("subscriptionSemester", "第二学期");
-					}
-				}
-			}
-			return Result.OK("", receiveList);
+			log.info("【领取表查询】用户：{}，角色：{}，总数：{}，当前页：{}", loginUser.getUsername(),
+					isAdmin ? "管理员" : (isCounselor ? "辅导员" : "学生"), pageList.getTotal(), pageNo);
+			return mapResult(pageList.getRecords(), pageList.getTotal(), pageNo, pageSize);
 		} catch (Exception e) {
 			log.error("获取领取记录失败", e);
 			return Result.error("获取失败：" + e.getMessage());
 		}
 	}
 
-
-	private void addParamFilter(HttpServletRequest request, StringBuilder sql, String param, String prefix, String suffix) {
-		String val = request.getParameter(param);
-		if (oConvertUtils.isNotEmpty(val)) sql.append(" AND ").append(prefix).append(val).append(suffix);
-	}
-
-	private void addParamLikeFilter(HttpServletRequest request, StringBuilder sql, String param, String col) {
-		String val = request.getParameter(param);
-		if (oConvertUtils.isNotEmpty(val)) {
-			String key = val.trim();
-			if (col.contains("IN (SELECT"))
-				sql.append(" AND ").append(col.replace("%", key));
-			else if (col.contains("%"))
-				sql.append(" AND ").append(col.replace("%", key));
-			else
-				sql.append(" AND ").append(col).append(" LIKE '%").append(key).append("%'");
+	/**
+	 * 当前筛选条件下的全部领取记录 ID（跨页全选，轻量）
+	 */
+	@Operation(summary = "领取表-当前条件全部ID（跨页全选）")
+	@GetMapping(value = "/listIds")
+	public Result<List<String>> queryListIds(HttpServletRequest request) {
+		LoginUser loginUser = (LoginUser) SecurityUtils.getSubject().getPrincipal();
+		if (loginUser == null) {
+			return Result.error("用户未登录，请先登录！");
+		}
+		try {
+			boolean[] roles = resolveRoles(loginUser);
+			TReceiveQuery q = buildQuery(request);
+			if (applyRoleFilter(loginUser, q, roles[0], roles[1])) {
+				return Result.OK(Collections.<String>emptyList());
+			}
+			return Result.OK(tReceiveService.listReceiveIds(q));
+		} catch (Exception e) {
+			log.error("获取领取记录ID列表失败", e);
+			return Result.error("获取失败：" + e.getMessage());
 		}
 	}
 

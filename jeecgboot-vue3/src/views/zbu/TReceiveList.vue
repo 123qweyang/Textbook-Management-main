@@ -83,7 +83,7 @@
           {{ record.textbookName || '未知教材' }}
         </template>
         <template v-if="column.dataIndex === 'receiveStatus'">
-          {{ record.receiveStatus === '1' ? '已领取' : '未领取' }}
+          {{ record.receiveStatus }}
         </template>
       </template>
     </BasicTable>
@@ -104,7 +104,7 @@ import { defHttp } from '/@/utils/http/axios';
 import TReceiveModal from './components/TReceiveModal.vue'
 import {columns, searchFormSchema, superQuerySchema} from './TReceive.data';
 import {
-  deleteOne, batchDelete, getImportUrl, getExportUrl, getMyReceive,
+  deleteOne, batchDelete, getImportUrl, getExportUrl, getMyReceive, listIds,
   getStudentById, getSubscriptionById, getTextbookById, getMajorById, getCollegeById, getStudentByNo,
   batchUpdateReceiveStatus
 } from './TReceive.api';
@@ -172,195 +172,58 @@ const getStudentInfoSafely = async (studentNo: string) => {
   }
 };
 
-const allReceiveKeys = ref<string[]>([]);
+// ========== 服务端分页/筛选/排序：数据由后端按当前查询条件返回，前端不再全量拉取或内存过滤 ==========
+const lastQueryParams = ref<any>({});
 
-// ========== 重构fetchTableData，使用视图数据 ==========
 const fetchTableData = async (params = {}) => {
   try {
-    const roleType = unref(userRoleType);
-    console.log(`【领取表-${roleType}端】开始获取数据，参数：`, params);
+    // BasicTable 会并入 pageNo/pageSize，此处原样透传给后端；筛选/排序同样由后端完成
+    const requestParams = { ...params };
+    lastQueryParams.value = { ...requestParams };
 
-    const res = await getMyReceive(params);
-    const rawRecords = res?.success ? res.result : (Array.isArray(res) ? res : []);
+    const res = await getMyReceive(requestParams);
+    const rawRecords = Array.isArray(res) ? res : (res?.records || []);
+    const total = Array.isArray(res) ? res.length : Number(res?.total || 0);
 
-    if (rawRecords.length === 0) {
-      return {records: [], total: 0};
-    }
+    const formattedRecords: Recordable[] = rawRecords.map(item => ({
+      ...item,
+      id: item.id,
+      subscriptionId: item.subscriptionId || item.subscription_id,
+      receiveOperator: item.receiveOperator || item.receive_operator,
+      studentNo: item.studentNo || '未知学号',
+      studentName: item.studentName || '未知姓名',
+      textbookName: item.textbookName || '未知教材',
+      isbn: item.isbn || '',
+      collegeName: item.collegeName || '未知学院',
+      majorName: item.majorName || '未知专业',
+      className: item.className || '',
+      // 后端已归一化为 已领取/未领取，直接使用，不再自行推导
+      receiveStatus: item.receiveStatus,
+      receiveStatus_dictText: item.receiveStatus,
+      key: item.id
+    }));
 
+    // 学生端：按学号取本人信息（不再从列表首行推断，分页后首行可能是任意记录）
     if (unref(isStudent)) {
       const userInfo = userStore.getUserInfo || {};
-      const studentNo = userInfo.username || "";
+      const studentNo = userInfo.username || '';
       if (studentNo) {
+        currentStudentId.value = studentNo;
         const studentInfo = await getStudentInfoSafely(studentNo);
         if (studentInfo) {
           currentStudentInfo.value = studentInfo;
           currentStudentId.value = studentInfo.id || studentInfo.studentId || studentNo;
-        } else {
-          currentStudentId.value = rawRecords[0]?.receiveOperator || studentNo;
         }
       }
     }
 
-    // 直接使用视图返回的数据，移除串行异步请求
-    const formattedRecords: Recordable[] = rawRecords.map(item => ({
-      ...item,
-      id: item.id,
-      subscriptionId: item.subscription_id || item.subscriptionId,
-      studentId: item.student_id || item.studentId,
-      textbookId: item.textbook_id || item.textbookId,
-      receiveOperator: item.receive_operator || item.receiveOperator,
-      studentNo: item.studentNo || item.student_no || '未知学号',
-      studentName: item.studentName || item.student_name || '未知姓名',
-      textbookName: item.textbookName || item.textbook_name || '未知教材',
-      isbn: item.isbn || '',
-      collegeName: item.collegeName || item.college_name || '未知学院',
-      majorName: item.majorName || item.major_name || '未知专业',
-      receiveStatus: item.receiveStatus || item.receive_status || '0',
-      receiveStatus_dictText: (item.receiveStatus || item.receive_status) === '1' ? '已领取' : '未领取',
-      key: item.id || Math.random().toString(36).substr(2, 9)
-    }));
-
-    let filteredRecords = [...formattedRecords];
-    console.log('【领取表筛选】参数：', params);
-    if ((unref(isAdmin) || unref(isCounselor)) && Object.keys(params).length > 0) {
-      if (params.studentNo) {
-        const searchKey = params.studentNo.trim().toLowerCase();
-        filteredRecords = filteredRecords.filter(item =>
-          item.studentNo.toLowerCase().includes(searchKey)
-        );
-      }
-      if (params.studentName) {
-        const searchKey = params.studentName.trim().toLowerCase();
-        filteredRecords = filteredRecords.filter(item =>
-          item.studentName.toLowerCase().includes(searchKey)
-        );
-      }
-      if (params.isbn) {
-        const searchKey = params.isbn.trim().toLowerCase();
-        filteredRecords = filteredRecords.filter(item =>
-          (item.isbn || '').toLowerCase().includes(searchKey)
-        );
-      }
-      if (params.receiveStatus) {
-        console.log('【领取表筛选】receiveStatus参数：', params.receiveStatus, typeof params.receiveStatus);
-
-        // 处理不同类型的 receiveStatus 参数
-        let statusList = [];
-        if (Array.isArray(params.receiveStatus)) {
-          statusList = params.receiveStatus;
-        } else if (typeof params.receiveStatus === 'object' && params.receiveStatus !== null) {
-          // 如果是对象，尝试获取其值
-          if (params.receiveStatus.value !== undefined) {
-            statusList = [params.receiveStatus.value];
-          } else if (params.receiveStatus.label !== undefined) {
-            statusList = [params.receiveStatus.label];
-          } else {
-            statusList = [params.receiveStatus];
-          }
-        } else {
-          statusList = [params.receiveStatus];
-        }
-
-        console.log('【领取表筛选】statusList：', statusList);
-
-        // 调试：查看过滤前的记录
-        console.log('【领取表筛选】过滤前记录数：', filteredRecords.length);
-        console.log('【领取表筛选】过滤前记录状态：', filteredRecords.map(item => ({id: item.id, receiveStatus: item.receiveStatus, receiveStatus_dictText: item.receiveStatus_dictText})));
-
-        filteredRecords = filteredRecords.filter(item => {
-          // 处理不同的状态值格式
-          const itemStatus = item.receiveStatus || '0';
-          console.log('【领取表筛选】当前记录状态：', item.id, itemStatus, item.receiveStatus_dictText);
-
-          const match = statusList.some(status => {
-            // 处理状态值
-            let statusValue = status;
-            if (typeof status === 'object' && status !== null) {
-              if (status.value !== undefined) {
-                statusValue = status.value;
-              } else if (status.label !== undefined) {
-                statusValue = status.label;
-              }
-            }
-
-            console.log('【领取表筛选】比较状态：', statusValue, typeof statusValue, 'vs', itemStatus);
-
-            // 处理后端返回的文本状态值
-            if (itemStatus === '未领取') {
-              return statusValue === '0' || statusValue === '未领取';
-            } else if (itemStatus === '已领取') {
-              return statusValue === '1' || statusValue === '已领取';
-            } else {
-              // 其他情况，直接比较
-              return statusValue === itemStatus;
-            }
-          });
-
-          console.log('【领取表筛选】记录匹配结果：', item.id, match);
-          return match;
-        });
-
-        // 调试：查看过滤后的记录
-        console.log('【领取表筛选】过滤后记录数：', filteredRecords.length);
-        console.log('【领取表筛选】过滤后记录状态：', filteredRecords.map(item => ({id: item.id, receiveStatus: item.receiveStatus, receiveStatus_dictText: item.receiveStatus_dictText})));
-      }
-      // 学院筛选
-      if (params.collegeName) {
-        const key = params.collegeName.trim().toLowerCase();
-        filteredRecords = filteredRecords.filter(item =>
-          (item.collegeName || '').toLowerCase().includes(key)
-        );
-      }
-      // 专业筛选
-      if (params.majorName) {
-        const key = params.majorName.trim().toLowerCase();
-        filteredRecords = filteredRecords.filter(item =>
-          (item.majorName || '').toLowerCase().includes(key)
-        );
-      }
-      // 班级筛选
-      if (params.className) {
-        const key = params.className.trim().toLowerCase();
-        filteredRecords = filteredRecords.filter(item =>
-          (item.className || '').toLowerCase().includes(key)
-        );
-      }
-    }
-
-    // 处理排序
-    if (params.column && params.order) {
-      filteredRecords.sort((a, b) => {
-        const field = params.column;
-        const order = params.order === 'asc' ? 1 : -1;
-
-        // 处理不同类型字段的排序
-        if (typeof a[field] === 'string' && typeof b[field] === 'string') {
-          return a[field].localeCompare(b[field]) * order;
-        } else if (typeof a[field] === 'number' && typeof b[field] === 'number') {
-          return (a[field] - b[field]) * order;
-        } else if (a[field] instanceof Date && b[field] instanceof Date) {
-          return (a[field].getTime() - b[field].getTime()) * order;
-        } else if (a[field] && b[field]) {
-          // 处理其他类型的排序
-          return String(a[field]).localeCompare(String(b[field])) * order;
-        }
-        return 0;
-      });
-    }
-
-    allReceiveKeys.value = filteredRecords.map((r: any) => r.id);
-
-    return {
-      records: filteredRecords,
-      total: filteredRecords.length
-    };
+    return { records: formattedRecords, total };
   } catch (e) {
     console.error('【获取领取数据异常】：', e);
     createMessage.error('获取领取记录失败：' + (e.message || '网络异常'));
-    return {records: [], total: 0};
+    return { records: [], total: 0 };
   }
 };
-
 // ========== 注册表格（不变） ==========
 const { prefixCls, tableContext, onExportXls, onImportXls } = useListPage({
   tableProps:{
@@ -415,59 +278,46 @@ const { prefixCls, tableContext, onExportXls, onImportXls } = useListPage({
 
 const [registerTable, {reload}, { rowSelection, selectedRowKeys }] = tableContext;
 
-rowSelection.onSelectAll = (selected) => {
-  if (selected) {
-    selectedRowKeys.value = [...allReceiveKeys.value];
-  } else {
+// 跨页全选：点击时按当前筛选条件请求一次轻量 ID 列表（不再依赖前端持有的全量数据）
+rowSelection.onSelectAll = async (selected) => {
+  if (!selected) {
     selectedRowKeys.value = [];
+    return;
+  }
+  try {
+    const ids = await listIds({ ...lastQueryParams.value, pageNo: 1, pageSize: 1 });
+    selectedRowKeys.value = Array.isArray(ids) ? ids : [];
+  } catch (e) {
+    selectedRowKeys.value = [];
+    createMessage.error('获取全部领取记录ID失败，请重试');
   }
 };
 const superQueryConfig = reactive(superQuerySchema);
 
-// ========== 批量修改领取状态： 核心修改（去掉所有loading，彻底无报错） ==========
+// ========== 批量修改领取状态 ==========
+// 状态过滤已下移到后端（只更新「当前状态与目标状态相反」的记录），
+// 前端不再调用 fetchTableData() 重新拉取全量数据来做预筛。
 const handleBatchUpdateReceiveStatus = async () => {
   if (receiving.value) return;
+  if (selectedRowKeys.value.length === 0) {
+    createMessage.info('请先选中要修改的记录！');
+    return;
+  }
   receiving.value = true;
   try {
-    let receiveIds: string[] = [];
-    const tableData = await fetchTableData();
-
-    // 1. 检查是否有选中的记录
-    if (selectedRowKeys.value.length === 0) {
-      createMessage.info("请先选中要修改的记录！");
-      return;
-    }
-
-    // 2. 筛选选中的未领取记录
-    const validRecords = tableData.records.filter(item => {
-      const isUnReceived = item.receiveStatus !== '1' && item.receiveStatus !== '已领取';
-      const isSelected = selectedRowKeys.value.includes(item.id);
-      return isUnReceived && isSelected;
-    });
-    receiveIds = validRecords.map(item => item.id).filter(Boolean);
-
-    // 3. 无数据判断
-    if (receiveIds.length === 0) {
-      createMessage.info("暂无选中的未领取记录需要修改！");
-      return;
-    }
-
-    //  关键修改：去掉所有loading相关代码，直接调用接口
+    const receiveIds = [...selectedRowKeys.value];
     const res = await batchUpdateReceiveStatus({
       ids: receiveIds,
       receiveStatus: '1',
       receiveOperator: userStore.getUserInfo.id
     });
-    createMessage.success(res.msg || `成功修改${receiveIds.length}条记录的领取状态！`);
-
+    createMessage.success(res?.msg || `成功修改${receiveIds.length}条记录的领取状态！`);
     reload();
   } catch (e: any) {
-    console.error("【批量修改领取状态失败】：", e);
-    const errorMsg = e.msg || e.message || "";
-    if (errorMsg.includes("无权限")) {
-      createMessage.error("你没有权限修改该记录！");
-    } else if (errorMsg.includes("无数据被更新")) {
-      createMessage.info("暂无未领取的记录需要修改！");
+    console.error('【批量标记为已领取失败】：', e);
+    const errorMsg = e.msg || e.message || '';
+    if (errorMsg.includes('无权限')) {
+      createMessage.error('你没有权限修改该记录！');
     } else {
       createMessage.error(errorMsg || '领取状态修改失败，请重试！');
     }
@@ -478,43 +328,25 @@ const handleBatchUpdateReceiveStatus = async () => {
 
 const handleBatchUpdateReceiveStatusUn = async () => {
   if (receiving.value) return;
+  if (selectedRowKeys.value.length === 0) {
+    createMessage.info('请先选中要修改的记录！');
+    return;
+  }
   receiving.value = true;
   try {
-    let receiveIds: string[] = [];
-    const tableData = await fetchTableData();
-
-    if (selectedRowKeys.value.length === 0) {
-      createMessage.info("请先选中要修改的记录！");
-      return;
-    }
-
-    const validRecords = tableData.records.filter(item => {
-      const isReceived = item.receiveStatus === '1' || item.receiveStatus === '已领取';
-      const isSelected = selectedRowKeys.value.includes(item.id);
-      return isReceived && isSelected;
-    });
-    receiveIds = validRecords.map(item => item.id).filter(Boolean);
-
-    if (receiveIds.length === 0) {
-      createMessage.info("暂无选中的已领取记录需要修改！");
-      return;
-    }
-
+    const receiveIds = [...selectedRowKeys.value];
     const res = await batchUpdateReceiveStatus({
       ids: receiveIds,
       receiveStatus: '0',
       receiveOperator: userStore.getUserInfo.id
     });
-    createMessage.success(res.msg || `成功修改${receiveIds.length}条记录的领取状态！`);
-
+    createMessage.success(res?.msg || `成功修改${receiveIds.length}条记录的领取状态！`);
     reload();
   } catch (e: any) {
-    console.error("【批量修改领取状态失败】：", e);
-    const errorMsg = e.msg || e.message || "";
-    if (errorMsg.includes("无权限")) {
-      createMessage.error("你没有权限修改该记录！");
-    } else if (errorMsg.includes("无数据被更新")) {
-      createMessage.info("暂无已领取的记录需要修改！");
+    console.error('【批量标记为未领取失败】：', e);
+    const errorMsg = e.msg || e.message || '';
+    if (errorMsg.includes('无权限')) {
+      createMessage.error('你没有权限修改该记录！');
     } else {
       createMessage.error(errorMsg || '领取状态修改失败，请重试！');
     }
@@ -522,7 +354,6 @@ const handleBatchUpdateReceiveStatusUn = async () => {
     receiving.value = false;
   }
 };
-
 // ========== 工具函数（不变） ==========
 function handleSuperQuery(params) {
   Object.keys(params).map((k) => {
@@ -583,10 +414,6 @@ onMounted(async () => {
     waitCount++;
   }
 
-  console.log('【领取表-完整用户信息】', userStore.getUserInfo);
-  console.log('【领取表-用户名】', userStore.getUserInfo?.username);
-  console.log('【领取表-角色码原始值】', userStore.getUserInfo?.roleCode);
-  console.log('【领取表-最终识别角色类型】', unref(userRoleType));
 
   reload();
 });

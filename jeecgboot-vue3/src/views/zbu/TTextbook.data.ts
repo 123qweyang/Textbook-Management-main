@@ -103,7 +103,9 @@ export const searchFormSchema: FormSchema[] = [
   {
     label: "教材名称",
     field: "textbookName",
-    component: 'JInput',
+    // 说明：后端是手写 like 查询，JInput 会把值包成 *关键字*（给 QueryGenerator 用的），
+    // 导致拼出 LIKE '%*关键字*%' 永远查不到。这里用普通 Input，后端也会兜底剥掉星号。
+    component: 'Input',
   },
   {
     label: "启用学年",

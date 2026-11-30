@@ -1,4 +1,4 @@
-﻿<template>
+<template>
   <div>
     <div class="bill-table-container">
       <BasicTable
@@ -69,14 +69,14 @@
 </template>
 
 <script lang="ts" name="zbu-studentBill" setup>
-import {ref, reactive, computed, unref, watch, onMounted} from 'vue';
+import {ref, reactive, computed, unref, onMounted} from 'vue';
 import {BasicTable, useTable, TableAction} from '/@/components/Table';
 import {useModal} from '/@/components/Modal';
 import { useListPage } from '/@/hooks/system/useListPage'
 import StudentBillModal from './components/StudentBillModal.vue'
 import {columns, searchFormSchema, superQuerySchema} from './StudentBill.data';
 import {
-  list, deleteOne, batchDelete, getImportUrl, getExportUrl,
+  list, listIds, deleteOne, batchDelete, getImportUrl, getExportUrl,
   syncFromSubscription
 } from './StudentBill.api';
 import { useUserStore } from '/@/store/modules/user';
@@ -169,11 +169,10 @@ const fetchBillList = async (params = {}) => {
         createMessage.warning("未获取到你的登录学号，请重新登录");
         return { records: [], total: 0 };
       }
-      requestParams.studentNo = loginUsername;
-      requestParams.student_id = loginUsername;
+      requestParams.studentId = loginUsername;
     }
 
-    // 仅首次加载时，默认查询当前学年；取消勾选后不再强制回填
+    // 仅首次加载时，默认查询当前学年
     if (!requestParams.subscriptionYear && isFirstQuery.value) {
       const now = new Date();
       const currentYear = now.getFullYear();
@@ -182,117 +181,37 @@ const fetchBillList = async (params = {}) => {
     }
     isFirstQuery.value = false;
 
+    lastQueryParams.value = { ...requestParams };
+
     const res = await list(requestParams);
-    console.log('【账单列表】后端返回原始数据：', JSON.stringify(res).substring(0, 500));
-    console.log('【账单列表】当前页码/每页条数：', requestParams.pageNo, requestParams.pageSize);
     const rawRecords = res.records || [];
-    console.log('【账单列表】原始记录数量：', rawRecords.length);
     const formattedRecords: Recordable[] = [];
 
     for (const item of rawRecords) {
-      const studentNo = item.studentNo || item.student_id || item.studentId || "未知学号";
-      const studentName = item.studentName || "未知姓名";
-      const majorName = item.majorName || "未知专业";
-      const textbookName = item.textbookName || "未知教材";
-
       formattedRecords.push({
         ...item,
-        id: item.id || `${item.studentId || ''}-${item.textbookName || ''}-${item.subscriptionYear || ''}`,
-        studentId: item.student_id || item.studentId,
-        subscriptionId: item.subscription_id || item.subscriptionId,
-        textbookId: item.textbook_id || item.textbookId,
-        majorId: item.major_id || item.majorId,
-        receiveId: item.receive_id || item.receiveId,
-        studentNo,
-        studentName,
-        majorName,
-        textbookName,
+        id: item.id || `${item.studentNo || ''}-${item.textbookName || ''}-${item.subscriptionYear || ''}`,
+        studentNo: item.studentNo || "未知学号",
+        studentName: item.studentName || "未知姓名",
+        majorName: item.majorName || "未知专业",
+        textbookName: item.textbookName || "未知教材",
         isbn: item.isbn || '',
-        collegeName: item.collegeName || item.college_name || '',
-        className: item.className || item.class_name || '',
-        subscriptionYear: item.subscriptionYear || item.subscription_year,
-        subscriptionSemester: item.subscriptionSemester || item.subscription_semester,
-        subscribeStatus: item.subscribeStatus || item.subscribe_status,
-        receiveStatus: item.receiveStatus || item.receive_status,
-        price: item.price,
-        discountPrice: item.discountPrice,
-        remark: item.remark,
+        collegeName: item.collegeName || '',
+        className: item.className || '',
       });
     }
 
-    let finalRecords = [...formattedRecords];
-    if (unref(isStudent) && Object.keys(requestParams).length > 0) {
-      if (requestParams.subscriptionYear) {
-        const year = requestParams.subscriptionYear.trim();
-        finalRecords = finalRecords.filter(item => (item.subscriptionYear || '').includes(year));
-      }
-      if (requestParams.subscriptionSemester) {
-        finalRecords = finalRecords.filter(item => item.subscriptionSemester === requestParams.subscriptionSemester);
-      }
-      if (requestParams.textbookName) {
-        const textbook = requestParams.textbookName.trim().toLowerCase();
-        finalRecords = finalRecords.filter(item => (item.textbookName || '').toLowerCase().includes(textbook));
-      }
-    }
-    // 管理员筛选：学院/专业/班级（直接字段匹配）
-    if (unref(isAdmin)) {
-      if (requestParams.collegeName) {
-        const searchKey = requestParams.collegeName.trim().toLowerCase();
-        finalRecords = finalRecords.filter(item =>
-          (item.collegeName || '').toLowerCase().includes(searchKey)
-        );
-      }
-      if (requestParams.majorName) {
-        const searchKey = requestParams.majorName.trim().toLowerCase();
-        finalRecords = finalRecords.filter(item =>
-          (item.majorName || '').toLowerCase().includes(searchKey)
-        );
-      }
-      if (requestParams.className) {
-        const searchKey = requestParams.className.trim().toLowerCase();
-        finalRecords = finalRecords.filter(item =>
-          (item.className || '').toLowerCase().includes(searchKey)
-        );
-      }
-    }
-
-    totalDiscountPrice.value = finalRecords.reduce((sum, item) => {
-      return sum + (Number(item.discountPrice) || 0);
-    }, 0);
-
     const originalTotal = res.total || 0;
+    let finalRecords = [...formattedRecords];
 
-    // 管理员模式：最后一行加总计
+    // 管理端：总计行（金额来自服务端聚合，不再前端全量求和）
     if (unref(isAdmin) && originalTotal > 0) {
-      // 额外请求全量数据，计算筛选后的真实总数和总计金额
-      let allTotalPrice = 0;
-      let filteredTotal = originalTotal;
-      try {
-        const allRes = await list({ ...requestParams, pageSize: 99999, pageNo: 1 });
-        const allRaw = allRes.records || [];
-        let allFiltered = [...allRaw];
-        if (requestParams.collegeName) {
-          const key = requestParams.collegeName.trim().toLowerCase();
-          allFiltered = allFiltered.filter(item => (item.collegeName || item.college_name || '').toLowerCase().includes(key));
-        }
-        if (requestParams.majorName) {
-          const key = requestParams.majorName.trim().toLowerCase();
-          allFiltered = allFiltered.filter(item => (item.majorName || item.major_name || '').toLowerCase().includes(key));
-        }
-        if (requestParams.className) {
-          const key = requestParams.className.trim().toLowerCase();
-          allFiltered = allFiltered.filter(item => (item.className || item.class_name || '').toLowerCase().includes(key));
-        }
-        filteredTotal = allFiltered.length;
-        allTotalPrice = allFiltered.reduce((sum, item) => sum + (Number(item.discountPrice) || 0), 0);
-      } catch (e) {
-        allTotalPrice = totalDiscountPrice.value;
-      }
-      totalDiscountPrice.value = allTotalPrice;
+      const serverTotalPrice = Number(res?.summary?.totalDiscountPrice) || 0;
+      totalDiscountPrice.value = serverTotalPrice;
 
       const pageSize = requestParams.pageSize || 10;
       const pageNo = requestParams.pageNo || 1;
-      const lastDataPage = Math.ceil(filteredTotal / pageSize) || 1;
+      const lastDataPage = Math.ceil(originalTotal / pageSize) || 1;
       const isLastDataPage = pageNo === lastDataPage;
       const isExtraPage = pageNo > lastDataPage;
 
@@ -308,7 +227,7 @@ const fetchBillList = async (params = {}) => {
         textbookName: '',
         isbn: '',
         price: '',
-        discountPrice: allTotalPrice,
+        discountPrice: serverTotalPrice,
         subscribeStatus: '',
         receiveStatus: '',
         remark: '',
@@ -324,7 +243,7 @@ const fetchBillList = async (params = {}) => {
       // 如果最后一页满了，总计会自动出现在下一页（isExtraPage时显示）
 
       tableData.value = finalRecords;
-      return { records: finalRecords, total: filteredTotal + 1 };
+      return { records: finalRecords, total: originalTotal + 1 };
     }
 
     tableData.value = finalRecords;
@@ -372,8 +291,6 @@ const { tableContext, onExportXls, onImportXls } = useListPage({
         merged.subscriptionYear = (currentMonth < 6) ? `${currentYear - 1}-${currentYear}` : `${currentYear}-${currentYear + 1}`;
       }
 
-      loadAllKeys(merged);
-
       return merged;
     },
   },
@@ -390,23 +307,23 @@ const { tableContext, onExportXls, onImportXls } = useListPage({
   },
 });
 
-// 预加载全量ID，用于跨页全选
-const allTableKeys = ref<string[]>([]);
-const loadAllKeys = async (searchParams?: any) => {
-  try {
-    const res = await list({ ...(searchParams || queryParam), pageSize: 99999, pageNo: 1 });
-    allTableKeys.value = (res?.records || []).map((r: any) => r.id).filter(Boolean);
-  } catch (e) { /* ignore */ }
-};
+// 记录最近一次列表查询参数，供跨页全选按需取 ID
+const lastQueryParams = ref<any>({});
 
 const [registerTable, {reload}, { rowSelection, selectedRowKeys }] = tableContext;
 
-// 全选时选择当前筛选条件下的所有数据（同步，使用预加载ID）
-rowSelection.onSelectAll = (selected) => {
-  if (selected && allTableKeys.value.length > 0) {
-    selectedRowKeys.value = [...allTableKeys.value];
-  } else {
+// 全选时按当前筛选条件按需请求轻量 ID 列表
+rowSelection.onSelectAll = async (selected) => {
+  if (!selected) {
     selectedRowKeys.value = [];
+    return;
+  }
+  try {
+    const ids = await listIds({ ...lastQueryParams.value, pageNo: 1, pageSize: 1 });
+    selectedRowKeys.value = Array.isArray(ids) ? ids : [];
+  } catch (e) {
+    selectedRowKeys.value = [];
+    createMessage.error('获取全部账单ID失败，请重试');
   }
 };
 
@@ -418,12 +335,6 @@ const billRowSelection = computed(() => {
 });
 
 const superQueryConfig = reactive(superQuerySchema);
-
-watch([tableData], () => {
-  totalDiscountPrice.value = tableData.value.reduce((sum, item) => {
-    return sum + (Number(item.discountPrice) || 0);
-  }, 0);
-}, { deep: true });
 
 async function handleSync() {
   if (!unref(isAdmin)) {

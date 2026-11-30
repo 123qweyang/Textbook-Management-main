@@ -4,7 +4,6 @@ import { useMessage } from "/@/hooks/web/useMessage";
 const { createConfirm } = useMessage();
 
 enum Api {
-  list = '/zbu/tReceive/list',
   save='/zbu/tReceive/add',
   edit='/zbu/tReceive/edit',
   deleteOne = '/zbu/tReceive/delete',
@@ -12,6 +11,7 @@ enum Api {
   importExcel = '/zbu/tReceive/importExcel',
   exportXls = '/zbu/tReceive/exportXls',
   getMyReceive = '/zbu/tReceive/getMyReceive',
+  listIds = '/zbu/tReceive/listIds',
   getStudentById = '/zbu/tStudent/queryById',
   getSubscriptionById = '/zbu/tSubscription/queryById',
   getTextbookById = '/zbu/tTextbook/queryById',
@@ -25,11 +25,11 @@ enum Api {
 export const getExportUrl = Api.exportXls;
 export const getImportUrl = Api.importExcel;
 
-// 列表接口（保留原有，兼容旧逻辑）
-export const list = (params) => defHttp.get({url: Api.list, params});
-
-// 新增：对应征订表的getMySubscription，核心数据接口
+// 列表数据接口（服务端分页/筛选/排序）
 export const getMyReceive = (params) => defHttp.get({url: Api.getMyReceive, params});
+
+// 列表接口 - 仅取当前条件下的全部ID（跨页全选，轻量）
+export const listIds = (params) => defHttp.get({url: Api.listIds, params});
 
 // 删除单个（保留你原有逻辑，不修改）
 export const deleteOne = (params,handleSuccess) => {

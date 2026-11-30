@@ -93,18 +93,22 @@ public class TTextbookController extends JeecgController<TTextbook, ITTextbookSe
 			queryWrapper.eq("enable_semester", enableSemester);
 		}
 
-		// 其他可选条件
-		if (oConvertUtils.isNotEmpty(tTextbook.getSectionCode())) {
-			queryWrapper.like("section_code", tTextbook.getSectionCode());
+		// 其他可选条件（前端 JInput 会把关键字包成 *关键字* 用于模糊匹配，这里先剥掉星号再 like）
+		String sectionCodeLike = stripLikeWildcard(tTextbook.getSectionCode());
+		if (oConvertUtils.isNotEmpty(sectionCodeLike)) {
+			queryWrapper.like("section_code", sectionCodeLike);
 		}
-		if (oConvertUtils.isNotEmpty(tTextbook.getBusinessCode())) {
-			queryWrapper.like("business_code", tTextbook.getBusinessCode());
+		String businessCodeLike = stripLikeWildcard(tTextbook.getBusinessCode());
+		if (oConvertUtils.isNotEmpty(businessCodeLike)) {
+			queryWrapper.like("business_code", businessCodeLike);
 		}
-		if (oConvertUtils.isNotEmpty(tTextbook.getIsbn())) {
-			queryWrapper.like("isbn", tTextbook.getIsbn());
+		String isbnLike = stripLikeWildcard(tTextbook.getIsbn());
+		if (oConvertUtils.isNotEmpty(isbnLike)) {
+			queryWrapper.like("isbn", isbnLike);
 		}
-		if (oConvertUtils.isNotEmpty(tTextbook.getTextbookName())) {
-			queryWrapper.like("textbook_name", tTextbook.getTextbookName());
+		String textbookNameLike = stripLikeWildcard(tTextbook.getTextbookName());
+		if (oConvertUtils.isNotEmpty(textbookNameLike)) {
+			queryWrapper.like("textbook_name", textbookNameLike);
 		}
 
 	// 动态排序：支持前端点击列头排序（前端传驼峰，转为下划线）
@@ -154,10 +158,16 @@ public class TTextbookController extends JeecgController<TTextbook, ITTextbookSe
 		}
 
 		if (oConvertUtils.isNotEmpty(tTextbook.getIsbn())) {
-			queryWrapper.like("isbn", tTextbook.getIsbn());
+			String isbnLike = stripLikeWildcard(tTextbook.getIsbn());
+			if (oConvertUtils.isNotEmpty(isbnLike)) {
+				queryWrapper.like("isbn", isbnLike);
+			}
 		}
 		if (oConvertUtils.isNotEmpty(tTextbook.getTextbookName())) {
-			queryWrapper.like("textbook_name", tTextbook.getTextbookName());
+			String textbookNameLike = stripLikeWildcard(tTextbook.getTextbookName());
+			if (oConvertUtils.isNotEmpty(textbookNameLike)) {
+				queryWrapper.like("textbook_name", textbookNameLike);
+			}
 		}
 
 		List<TTextbook> list = tTextbookService.list(queryWrapper);
@@ -176,6 +186,31 @@ public class TTextbookController extends JeecgController<TTextbook, ITTextbookSe
 	@RequiresPermissions("zbu:t_textbook:add")
 	@PostMapping(value = "/add")
 	public Result<String> add(@RequestBody TTextbook tTextbook) {
+		// ISBN 清洗（去掉空格/横线），与导入保持一致
+		if (oConvertUtils.isNotEmpty(tTextbook.getIsbn())) {
+			tTextbook.setIsbn(tTextbook.getIsbn().replaceAll("[\\s-]", ""));
+		}
+		// 同 ISBN + 启用学年 + 启用学期 查重：防止同一本书被重复录入，
+		// 导致选用/征订时出现"两本同名教材"（历史问题：9787112314300 被录了两次）
+		if (oConvertUtils.isNotEmpty(tTextbook.getIsbn())
+				&& oConvertUtils.isNotEmpty(tTextbook.getEnableYear())
+				&& oConvertUtils.isNotEmpty(tTextbook.getEnableSemester())) {
+			tTextbook.setEnableSemester(SemesterUtil.normalizeCode(tTextbook.getEnableSemester()));
+			QueryWrapper<TTextbook> dupWrapper = new QueryWrapper<>();
+			dupWrapper.eq("isbn", tTextbook.getIsbn())
+					.eq("enable_year", tTextbook.getEnableYear())
+					.eq("enable_semester", tTextbook.getEnableSemester());
+			long dupCount = tTextbookService.count(dupWrapper);
+			if (dupCount > 0) {
+				log.warn("【教材新增】重复教材被拦截：ISBN={}，启用学年={}，启用学期={}",
+						tTextbook.getIsbn(), tTextbook.getEnableYear(), tTextbook.getEnableSemester());
+				return Result.error("添加失败：该教材已存在（ISBN：" + tTextbook.getIsbn()
+						+ "，启用学年：" + tTextbook.getEnableYear()
+						+ "，启用学期：" + SemesterUtil.toLabel(tTextbook.getEnableSemester())
+						+ "），请勿重复添加；如需修改请直接编辑已有记录。");
+			}
+		}
+
 		tTextbookService.save(tTextbook);
 
 		return Result.OK("添加成功！");
@@ -639,6 +674,17 @@ public class TTextbookController extends JeecgController<TTextbook, ITTextbookSe
 		return sb.toString();
 	}
 
+	/**
+	 * 去掉前端 JInput 包裹的星号（*关键字*），并去掉首尾空格。
+	 * 后端是手写 like，若不剥星号会拼出 LIKE '%*关键字*%'，永远查不到数据。
+	 */
+	private String stripLikeWildcard(String value) {
+		if (value == null) {
+			return null;
+		}
+		return value.replaceAll("^\\*+|\\*+$", "").trim();
+	}
+
 	private void syncBillPriceByTextbook(String textbookId, TTextbook textbook) {
 		try {
 			BigDecimal price = textbook.getPrice() != null ? textbook.getPrice() : BigDecimal.ZERO;
@@ -647,6 +693,14 @@ public class TTextbookController extends JeecgController<TTextbook, ITTextbookSe
 
 			UpdateWrapper<StudentBill> billUpdateWrapper = new UpdateWrapper<>();
 			billUpdateWrapper.eq("textbook_name", textbook.getTextbookName());
+			// 账单按"教材名称"关联，同名教材可能存在于不同学年/学期，因此再用启用学年/学期收窄范围，
+			// 避免改一本教材的价格把其它学年同名教材的账单也改了
+			if (oConvertUtils.isNotEmpty(textbook.getEnableYear())) {
+				billUpdateWrapper.eq("subscription_year", textbook.getEnableYear());
+			}
+			if (oConvertUtils.isNotEmpty(textbook.getEnableSemester())) {
+				billUpdateWrapper.eq("subscription_semester", SemesterUtil.normalizeCode(textbook.getEnableSemester()));
+			}
 			billUpdateWrapper.set("price", price);
 			billUpdateWrapper.set("discount_price", discountPrice);
 			billUpdateWrapper.set("update_time", new Date());

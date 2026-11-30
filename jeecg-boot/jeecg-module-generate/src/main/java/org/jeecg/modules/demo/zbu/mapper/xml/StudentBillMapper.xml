@@ -2,4 +2,150 @@
 <!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
 <mapper namespace="org.jeecg.modules.demo.zbu.mapper.StudentBillMapper">
 
+  <!-- 列表过滤条件（作用于 student_bill sb LEFT JOIN t_student st） -->
+  <sql id="billWhere">
+    <where>
+      <if test="q.studentNo != null and q.studentNo != ''">
+        AND sb.student_id LIKE CONCAT('%', #{q.studentNo}, '%')
+      </if>
+      <if test="q.studentIdEquals != null and q.studentIdEquals != ''">
+        AND sb.student_id = #{q.studentIdEquals}
+      </if>
+      <if test="q.studentIdIn != null and q.studentIdIn.size() > 0">
+        AND sb.student_id IN
+        <foreach collection="q.studentIdIn" item="sid" open="(" separator="," close=")">#{sid}</foreach>
+      </if>
+      <if test="q.studentName != null and q.studentName != ''">
+        AND st.student_name LIKE CONCAT('%', #{q.studentName}, '%')
+      </if>
+      <if test="q.collegeName != null and q.collegeName != ''">
+        AND sb.college_name LIKE CONCAT('%', #{q.collegeName}, '%')
+      </if>
+      <if test="q.majorName != null and q.majorName != ''">
+        AND sb.major_name LIKE CONCAT('%', #{q.majorName}, '%')
+      </if>
+      <if test="q.className != null and q.className != ''">
+        AND sb.class_name LIKE CONCAT('%', #{q.className}, '%')
+      </if>
+      <if test="q.year != null and q.year != ''">
+        AND sb.subscription_year = #{q.year}
+      </if>
+      <if test="q.semester != null and q.semester != ''">
+        AND sb.subscription_semester = #{q.semester}
+      </if>
+      <if test="q.textbookName != null and q.textbookName != ''">
+        AND sb.textbook_name LIKE CONCAT('%', #{q.textbookName}, '%')
+      </if>
+      <if test="q.isbn != null and q.isbn != ''">
+        AND sb.isbn LIKE CONCAT('%', #{q.isbn}, '%')
+      </if>
+      <if test="q.subscribeStatusList != null and q.subscribeStatusList.size() > 0">
+        AND sb.subscribe_status IN
+        <foreach collection="q.subscribeStatusList" item="s" open="(" separator="," close=")">#{s}</foreach>
+      </if>
+      <if test="q.receiveStatusList != null and q.receiveStatusList.size() > 0">
+        AND sb.receive_status IN
+        <foreach collection="q.receiveStatusList" item="s" open="(" separator="," close=")">#{s}</foreach>
+      </if>
+    </where>
+  </sql>
+
+  <select id="selectBillPage" resultType="org.jeecg.modules.demo.zbu.vo.StudentBillRowVO">
+    SELECT sb.id                    AS id,
+           sb.student_id            AS studentNo,
+           st.student_name          AS studentName,
+           sb.class_name            AS className,
+           sb.college_name          AS collegeName,
+           sb.major_name            AS majorName,
+           sb.subscription_year     AS subscriptionYear,
+           sb.subscription_semester AS subscriptionSemester,
+           sb.textbook_name         AS textbookName,
+           sb.isbn                  AS isbn,
+           sb.price                 AS price,
+           sb.discount_price        AS discountPrice,
+           sb.subscribe_status      AS subscribeStatus,
+           sb.receive_status        AS receiveStatus,
+           sb.remark                AS remark,
+           sb.create_time           AS createTime,
+           sb.update_time           AS updateTime
+    FROM student_bill sb
+    LEFT JOIN t_student st ON sb.student_id = st.student_id
+    <include refid="billWhere"/>
+    <!--
+      tie-breaker 的排序方向必须与主排序列一致（都用 ${q.sortOrder}）：
+      InnoDB 二级索引隐含附带主键，idx_sb_create_time 实际等价于 (create_time, id)。
+      反向扫描该索引得到的是 (create_time DESC, id DESC)，若 tie-breaker 写成 id ASC，
+      方向冲突会导致优化器放弃索引反向扫描、退化为 filesort（实测 7,084 行使用 filesort）。
+      方向一致时 EXPLAIN 为 Backward index scan 且无 filesort。
+    -->
+    ORDER BY ${q.sortColumn} ${q.sortOrder}, sb.id ${q.sortOrder}
+  </select>
+
+  <select id="selectBillTotalPrice" resultType="java.math.BigDecimal">
+    SELECT COALESCE(SUM(sb.discount_price), 0)
+    FROM student_bill sb
+    LEFT JOIN t_student st ON sb.student_id = st.student_id
+    <include refid="billWhere"/>
+  </select>
+
+  <select id="selectBillIds" resultType="java.lang.String">
+    SELECT sb.id
+    FROM student_bill sb
+    LEFT JOIN t_student st ON sb.student_id = st.student_id
+    <include refid="billWhere"/>
+    <!--
+      tie-breaker 的排序方向必须与主排序列一致（都用 ${q.sortOrder}）：
+      InnoDB 二级索引隐含附带主键，idx_sb_create_time 实际等价于 (create_time, id)。
+      反向扫描该索引得到的是 (create_time DESC, id DESC)，若 tie-breaker 写成 id ASC，
+      方向冲突会导致优化器放弃索引反向扫描、退化为 filesort（实测 7,084 行使用 filesort）。
+      方向一致时 EXPLAIN 为 Backward index scan 且无 filesort。
+    -->
+    ORDER BY ${q.sortColumn} ${q.sortOrder}, sb.id ${q.sortOrder}
+  </select>
+
+  <!-- 汇总页过滤条件（作用于视图 v_student_bill_summary） -->
+  <sql id="summaryWhere">
+    <where>
+      <if test="q.studentNo != null and q.studentNo != ''">
+        AND studentNo LIKE CONCAT('%', #{q.studentNo}, '%')
+      </if>
+      <if test="q.studentName != null and q.studentName != ''">
+        AND studentName LIKE CONCAT('%', #{q.studentName}, '%')
+      </if>
+      <if test="q.collegeName != null and q.collegeName != ''">
+        AND collegeName LIKE CONCAT('%', #{q.collegeName}, '%')
+      </if>
+      <if test="q.majorName != null and q.majorName != ''">
+        AND majorName LIKE CONCAT('%', #{q.majorName}, '%')
+      </if>
+      <if test="q.className != null and q.className != ''">
+        AND className LIKE CONCAT('%', #{q.className}, '%')
+      </if>
+      <if test="q.studentIdIn != null and q.studentIdIn.size() > 0">
+        AND studentId IN
+        <foreach collection="q.studentIdIn" item="sid" open="(" separator="," close=")">#{sid}</foreach>
+      </if>
+      <if test="q.year != null and q.year != ''">
+        AND schoolYear = #{q.year}
+      </if>
+      <if test="q.semester != null and q.semester != ''">
+        AND semester = #{q.semester}
+      </if>
+    </where>
+  </sql>
+
+  <select id="selectSummaryPage" resultType="java.util.LinkedHashMap">
+    SELECT studentId, studentNo, studentName, className, majorName, collegeName,
+           schoolYear, semester, totalDiscountPrice
+    FROM v_student_bill_summary
+    <include refid="summaryWhere"/>
+    ORDER BY studentId, schoolYear DESC, semester
+  </select>
+
+  <select id="selectSummaryTotalPrice" resultType="java.math.BigDecimal">
+    SELECT COALESCE(SUM(totalDiscountPrice), 0)
+    FROM v_student_bill_summary
+    <include refid="summaryWhere"/>
+  </select>
+
 </mapper>

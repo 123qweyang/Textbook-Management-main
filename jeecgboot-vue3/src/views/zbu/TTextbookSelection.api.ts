@@ -11,6 +11,7 @@ enum Api {
   deleteBatch = '/zbu/tTextbookSelection/deleteBatch',
   importExcel = '/zbu/tTextbookSelection/importExcel',
   exportXls = '/zbu/tTextbookSelection/exportXls',
+  regenerateSubscription = '/zbu/tTextbookSelection/regenerateSubscription',
 }
 /**
  * 导出api
@@ -61,4 +62,12 @@ export const batchDelete = (params, handleSuccess) => {
 export const saveOrUpdate = (params, isUpdate) => {
   let url = isUpdate ? Api.edit : Api.save;
   return defHttp.post({url: url, params});
+}
+
+/**
+ * 补生成征订记录（幂等：已存在的征订不会重复生成，只补建缺失的学生）
+ * @param params { ids: '选用记录ID，多个用逗号分隔' }
+ */
+export const regenerateSubscription = (params) => {
+  return defHttp.post({url: Api.regenerateSubscription, params}, {joinParamsToUrl: true});
 }

@@ -147,7 +147,7 @@ public class TStudentController extends JeecgController<TStudent, ITStudentServi
 		String username = loginUser.getUsername();
 
 		// 判断是否是管理员
-		boolean isAdmin = "admin".equals(username) || "sysadmin".equals(username);
+		boolean isAdmin = isAdminUser(loginUser);
 
 		// 判断是否是辅导员
 		boolean isCounselor = false;
@@ -270,7 +270,7 @@ public class TStudentController extends JeecgController<TStudent, ITStudentServi
 			String username = loginUser.getUsername();
 
 			// 判断是否是管理员
-			boolean isAdmin = "admin".equals(username) || "sysadmin".equals(username);
+			boolean isAdmin = isAdminUser(loginUser);
 
 			// 判断是否是辅导员
 			boolean isCounselor = false;
@@ -766,7 +766,7 @@ public class TStudentController extends JeecgController<TStudent, ITStudentServi
 			String username = loginUser.getUsername();
 
 			// 判断是否是管理员
-			boolean isAdmin = "admin".equals(username) || "sysadmin".equals(username);
+			boolean isAdmin = isAdminUser(loginUser);
 
 			// 判断是否是辅导员
 			boolean isCounselor = false;
@@ -1253,14 +1253,17 @@ public class TStudentController extends JeecgController<TStudent, ITStudentServi
 
 			// 3. 遍历教材选用记录，为该学生生成关联记录
 			for (TTextbookSelection selection : selectionList) {
-				// 3.1 防重复：检查该学生+该教材+该学年是否已存在征订记录（不限学期）
+				// 3.1 防重复：检查该学生+该教材+该学年+该学期是否已存在征订记录
+				String selectionSemester = SemesterUtil.normalizeCode(selection.getSemester());
 				QueryWrapper<TSubscription> subExistWrapper = new QueryWrapper<>();
 				subExistWrapper.eq("student_id", student.getId())
 						.eq("textbook_id", selection.getTextbookId())
-						.eq("subscription_year", selection.getSchoolYear());
+						.eq("subscription_year", selection.getSchoolYear())
+						.eq("subscription_semester", selectionSemester);
 				if (tSubscriptionService.count(subExistWrapper) > 0) {
-					log.warn("学生{}（学号{}）已存在教材{}的征订记录，跳过",
-							student.getId(), student.getStudentId(), selection.getTextbookId());
+					log.warn("学生{}（学号{}）已存在教材{}在{}学年第{}学期的征订记录，跳过",
+							student.getId(), student.getStudentId(), selection.getTextbookId(),
+							selection.getSchoolYear(), selectionSemester);
 					continue;
 				}
 
@@ -1336,15 +1339,17 @@ public class TStudentController extends JeecgController<TStudent, ITStudentServi
 
 			// 4. 遍历教材选用记录，为该学生生成当前学年当前学期的征订记录
 			for (TTextbookSelection selection : selectionList) {
-				// 4.1 防重复：检查该学生+该教材+该学年是否已存在征订记录（不限学期）
+				// 4.1 防重复：检查该学生+该教材+该学年+该学期是否已存在征订记录
+				String selectionSemester = SemesterUtil.normalizeCode(selection.getSemester());
 				QueryWrapper<TSubscription> subExistWrapper = new QueryWrapper<>();
 				subExistWrapper.eq("student_id", student.getId())
 						.eq("textbook_id", selection.getTextbookId())
-						.eq("subscription_year", selection.getSchoolYear());
+						.eq("subscription_year", selection.getSchoolYear())
+						.eq("subscription_semester", selectionSemester);
 				if (tSubscriptionService.count(subExistWrapper) > 0) {
-					log.warn("学生{}（学号{}）已存在教材{}在{}学年的征订记录，跳过",
+					log.warn("学生{}（学号{}）已存在教材{}在{}学年第{}学期的征订记录，跳过",
 							student.getId(), student.getStudentId(), selection.getTextbookId(),
-							selection.getSchoolYear(), selection.getSemester());
+							selection.getSchoolYear(), selectionSemester);
 					continue;
 				}
 
@@ -1377,7 +1382,7 @@ public class TStudentController extends JeecgController<TStudent, ITStudentServi
 	 * 批量生成征订记录（导入学生专用，批量查询教材选用 + 批量插入征订，替代逐学生循环，显著提速）
 	 * 逻辑与单条 {@link #generateStudentSubscription(TStudent)} 完全一致：
 	 *   1) 按学生班级查生效(status='1')教材选用；
-	 *   2) 防重键 = 学生ID + 教材ID + 征订学年；
+	 *   2) 防重键 = 学生ID + 教材ID + 征订学年 + 征订学期；
 	 *   3) 生成征订记录，征订状态初始为'0'（未征订）。
 	 *
 	 * @param studentList 已通过 saveBatch 保存入库且主键ID已填充的学生列表
@@ -1415,7 +1420,7 @@ public class TStudentController extends JeecgController<TStudent, ITStudentServi
 			return;
 		}
 
-		// 3. 批量查询这些学生已有的征订记录，构建防重键集合（学生ID+教材ID+征订学年，与单条逻辑一致）
+		// 3. 批量查询这些学生已有的征订记录，构建防重键集合（学生ID+教材ID+征订学年+征订学期，与单条逻辑一致）
 		List<String> studentIds = studentsWithClass.stream()
 				.map(TStudent::getId)
 				.collect(Collectors.toList());
@@ -1424,7 +1429,8 @@ public class TStudentController extends JeecgController<TStudent, ITStudentServi
 			List<TSubscription> existSubs = tSubscriptionService.list(
 					new LambdaQueryWrapper<TSubscription>().in(TSubscription::getStudentId, batch));
 			for (TSubscription sub : existSubs) {
-				existingKeys.add(buildDedupKey(sub.getStudentId(), sub.getTextbookId(), sub.getSubscriptionYear()));
+				existingKeys.add(buildDedupKey(sub.getStudentId(), sub.getTextbookId(),
+						sub.getSubscriptionYear(), sub.getSubscriptionSemester()));
 			}
 		}
 
@@ -1444,12 +1450,15 @@ public class TStudentController extends JeecgController<TStudent, ITStudentServi
 					noTextbookCount++;
 					continue;
 				}
-				String dedupKey = buildDedupKey(student.getId(), selection.getTextbookId(), selection.getSchoolYear());
+				// 统一学期格式为字典码
+				String semester = SemesterUtil.normalizeCode(selection.getSemester() != null ? selection.getSemester().trim() : "");
+				String dedupKey = buildDedupKey(student.getId(), selection.getTextbookId(),
+						selection.getSchoolYear(), semester);
 				if (existingKeys.contains(dedupKey)) {
 					skipCount++;
 					continue;
 				}
-				// 防重：把本批次已组装的键也计入集合（对齐原单条逻辑：插入后count可见，同学年同学期重复选用只保留一条）
+				// 防重：把本批次已组装的键也计入集合（对齐原单条逻辑：插入后 count 可见，同学年同学期重复选用只保留一条）
 				existingKeys.add(dedupKey);
 				TSubscription subscription = new TSubscription();
 				subscription.setStudentId(student.getId()); // 学生主键ID
@@ -1457,8 +1466,6 @@ public class TStudentController extends JeecgController<TStudent, ITStudentServi
 				subscription.setSelectionId(selection.getId()); // 关联教材选用记录ID
 				subscription.setMajorId(selection.getMajorId()); // 专业ID
 				subscription.setSubscriptionYear(selection.getSchoolYear()); // 征订学年
-				// 统一学期格式为字典码
-				String semester = SemesterUtil.normalizeCode(selection.getSemester() != null ? selection.getSemester().trim() : "");
 				subscription.setSubscriptionSemester(semester); // 征订学期
 				subscription.setSubscribeStatus("0"); // 初始征订状态（未征订）
 				subscription.setRemark("");
@@ -1480,10 +1487,11 @@ public class TStudentController extends JeecgController<TStudent, ITStudentServi
 	}
 
 	/**
-	 * 构建征订记录防重键：学生ID + 教材ID + 征订学年（与单条逻辑的防重查询条件一致）
+	 * 构建征订记录防重键：学生ID + 教材ID + 征订学年 + 征订学期（与单条逻辑的防重查询条件一致）
 	 */
-	private String buildDedupKey(String studentId, String textbookId, String subscriptionYear) {
-		return studentId + "::" + textbookId + "::" + (subscriptionYear == null ? "" : subscriptionYear);
+	private String buildDedupKey(String studentId, String textbookId, String subscriptionYear, String subscriptionSemester) {
+		return studentId + "::" + textbookId + "::" + (subscriptionYear == null ? "" : subscriptionYear)
+				+ "::" + (subscriptionSemester == null ? "" : subscriptionSemester);
 	}
 
 	/**
@@ -1508,7 +1516,7 @@ public class TStudentController extends JeecgController<TStudent, ITStudentServi
 	public Result<List<TMajor>> getMajorList() {
 		LoginUser loginUser = (LoginUser) SecurityUtils.getSubject().getPrincipal();
 		String username = loginUser.getUsername();
-		boolean isAdmin = "admin".equals(username) || "sysadmin".equals(username);
+		boolean isAdmin = isAdminUser(loginUser);
 
 		if (isAdmin) {
 			List<TMajor> list = tMajorService.list();
@@ -1565,7 +1573,7 @@ public class TStudentController extends JeecgController<TStudent, ITStudentServi
 	public Result<List<TClass>> getClassListByMajor(@RequestParam(name = "majorId") String majorId) {
 		LoginUser loginUser = (LoginUser) SecurityUtils.getSubject().getPrincipal();
 		String username = loginUser.getUsername();
-		boolean isAdmin = "admin".equals(username) || "sysadmin".equals(username);
+		boolean isAdmin = isAdminUser(loginUser);
 
 		QueryWrapper<TClass> classWrapper = new QueryWrapper<>();
 		classWrapper.eq("major_id", majorId);
@@ -1628,6 +1636,26 @@ public class TStudentController extends JeecgController<TStudent, ITStudentServi
 
 	private String str(Object obj) {
 		return obj == null ? "" : obj.toString();
+	}
+
+	/**
+	 * 判断当前登录用户是否为管理员
+	 * 优先按角色码判断（兼容自建的管理员角色），用户名兜底
+	 */
+	private boolean isAdminUser(LoginUser loginUser) {
+		if (loginUser == null) {
+			return false;
+		}
+		String roleCodeStr = loginUser.getRoleCode();
+		if (oConvertUtils.isNotEmpty(roleCodeStr)) {
+			for (String code : roleCodeStr.split(",")) {
+				if ("admin".equals(code.trim())) {
+					return true;
+				}
+			}
+		}
+		String username = loginUser.getUsername();
+		return "admin".equals(username) || "sysadmin".equals(username);
 	}
 
 }

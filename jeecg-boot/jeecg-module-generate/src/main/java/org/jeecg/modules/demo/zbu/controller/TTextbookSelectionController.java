@@ -13,6 +13,7 @@ import org.jeecg.common.util.oConvertUtils;
 import org.jeecg.modules.demo.zbu.entity.*;
 import org.jeecg.modules.demo.zbu.service.*;
 
+import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;
 import com.baomidou.mybatisplus.core.metadata.IPage;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
@@ -28,6 +29,7 @@ import org.jeecg.common.system.vo.LoginUser;
 import org.jeecgframework.poi.excel.view.JeecgEntityExcelView;
 import org.jeecg.common.system.base.controller.JeecgController;
 import org.jeecg.modules.demo.zbu.vo.ImportErrorExportUtil;
+import org.jeecg.modules.demo.zbu.vo.SubscriptionGenResult;
 import org.jeecg.modules.demo.zbu.util.SemesterUtil;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
@@ -201,26 +203,58 @@ public class TTextbookSelectionController extends JeecgController<TTextbookSelec
 	@PostMapping(value = "/add")
 	@Transactional(rollbackFor = Exception.class)
 	public Result<String> add(@RequestBody TTextbookSelection tTextbookSelection) {
+		// 0. 默认值兜底（与导入保持一致：学期统一为字典码，未传生效状态默认生效）
+		if (oConvertUtils.isEmpty(tTextbookSelection.getSelectionStatus())) {
+			tTextbookSelection.setSelectionStatus("1");
+		}
+		if (oConvertUtils.isEmpty(tTextbookSelection.getSemester())) {
+			tTextbookSelection.setSemester("1");
+		} else {
+			tTextbookSelection.setSemester(SemesterUtil.normalizeCode(tTextbookSelection.getSemester()));
+		}
+
+		// 0.1 重复选用校验：同一班级 + 同一教材 + 同一学年 + 同一学期只能有一条选用记录
+		//     （历史上重复导入产生过"一条生效一条失效"，导致学生出现重复征订，这里从入口拦住）
+		if (oConvertUtils.isNotEmpty(tTextbookSelection.getClassId())
+				&& oConvertUtils.isNotEmpty(tTextbookSelection.getTextbookId())) {
+			QueryWrapper<TTextbookSelection> dupWrapper = new QueryWrapper<>();
+			dupWrapper.eq("class_id", tTextbookSelection.getClassId())
+					.eq("textbook_id", tTextbookSelection.getTextbookId())
+					.eq("school_year", tTextbookSelection.getSchoolYear())
+					.eq("semester", tTextbookSelection.getSemester());
+			long dupCount = tTextbookSelectionService.count(dupWrapper);
+			if (dupCount > 0) {
+				TTextbook dupTextbook = tTextbookService.getById(tTextbookSelection.getTextbookId());
+				String dupTextbookName = dupTextbook != null ? dupTextbook.getTextbookName()
+						: tTextbookSelection.getTextbookId();
+				log.warn("【教材选用新增】重复选用被拦截：班级={}，教材={}，{}学年{}",
+						tTextbookSelection.getClassId(), dupTextbookName,
+						tTextbookSelection.getSchoolYear(), SemesterUtil.toLabel(tTextbookSelection.getSemester()));
+				return Result.error("添加失败：该班级在" + tTextbookSelection.getSchoolYear() + "学年"
+						+ SemesterUtil.toLabel(tTextbookSelection.getSemester()) + "已选用教材《" + dupTextbookName
+						+ "》，请勿重复添加；若教材信息有变动，请直接编辑已有记录。");
+			}
+		}
+
 		// 1. 保存教材选用记录
 		tTextbookSelectionService.save(tTextbookSelection);
 		log.info("新增教材选用记录成功，ID：{}", tTextbookSelection.getId());
 
-		// 2. 自动生成征订记录
+		// 2. 自动生成征订记录（返回生成结果，0 条时在提示里说清楚原因，不再静默成功）
+		SubscriptionGenResult genResult;
 		try {
-			generateSubscriptionFromSelection(tTextbookSelection.getId());
-			log.info("为教材选用记录{}生成征订记录成功", tTextbookSelection.getId());
-			StudentBill dummyBill = new StudentBill();
-			dummyBill.setMajorName(tMajorService.getById(tTextbookSelection.getMajorId()).getMajorName());
-			dummyBill.setSubscriptionYear(tTextbookSelection.getSchoolYear());
-			dummyBill.setSubscriptionSemester(tTextbookSelection.getSemester());
+			genResult = generateSubscriptionFromSelection(tTextbookSelection.getId());
 			studentAllBillSummaryController.autoSummarySubscriptionData();
-			log.info("新增教材选用后，触发总账单重新汇总");
+			log.info("新增教材选用后，触发总账单重新汇总；征订生成结果：{}", genResult.summary());
 		} catch (Exception e) {
 			log.error("生成征订记录失败", e);
 			throw new RuntimeException("新增教材选用成功，但生成征订记录失败：" + e.getMessage());
 		}
 
-		return Result.OK("添加成功！");
+		if (genResult.createdNothing()) {
+			log.warn("【教材选用新增】未新增任何征订记录，选用ID={}，{}", tTextbookSelection.getId(), genResult.summary());
+		}
+		return Result.OK("添加成功！" + genResult.summary());
 	}
 
 	/**
@@ -243,12 +277,49 @@ public class TTextbookSelectionController extends JeecgController<TTextbookSelec
 				return Result.error("未找到待编辑的教材选用记录，ID：" + selectionId);
 			}
 
-			String newTextbookId = tTextbookSelection.getTextbookId();
-			if (oConvertUtils.isNotEmpty(newTextbookId)) {
-				TTextbook newTextbook = tTextbookService.getById(newTextbookId);
-				if (newTextbook == null) {
-					return Result.error("当前选择的教材ID不存在(若您重新导入了教材记录，也要重新导入教材选用记录)");
-				}
+			// 1.1 合并"新值优先、缺省取旧值"：编辑请求只带部分字段时，避免把 null 当成"改成了 null"
+			if (oConvertUtils.isNotEmpty(tTextbookSelection.getSemester())) {
+				tTextbookSelection.setSemester(SemesterUtil.normalizeCode(tTextbookSelection.getSemester()));
+			}
+			String effClassId = firstNonEmpty(tTextbookSelection.getClassId(), oldSelection.getClassId());
+			String effMajorId = firstNonEmpty(tTextbookSelection.getMajorId(), oldSelection.getMajorId());
+			String effTextbookId = firstNonEmpty(tTextbookSelection.getTextbookId(), oldSelection.getTextbookId());
+			String effSchoolYear = firstNonEmpty(tTextbookSelection.getSchoolYear(), oldSelection.getSchoolYear());
+			String effSemester = SemesterUtil.normalizeCode(
+					firstNonEmpty(tTextbookSelection.getSemester(), oldSelection.getSemester()));
+			String effStatus = firstNonEmpty(tTextbookSelection.getSelectionStatus(), oldSelection.getSelectionStatus());
+			String oldSemester = SemesterUtil.normalizeCode(oldSelection.getSemester());
+
+			// 1.2 教材必须存在（否则后续级联取不到教材名称）
+			TTextbook newTextbook = tTextbookService.getById(effTextbookId);
+			if (newTextbook == null) {
+				return Result.error("当前选择的教材ID不存在(若您重新导入了教材记录，也要重新导入教材选用记录)");
+			}
+
+			// 1.3 改成与该班级已有选用重复的教材时直接拒绝，
+			//     避免"一个班同一本书两条选用 → 学生两条征订"的重复数据
+			QueryWrapper<TTextbookSelection> dupWrapper = new QueryWrapper<>();
+			dupWrapper.eq("class_id", effClassId)
+					.eq("textbook_id", effTextbookId)
+					.eq("school_year", effSchoolYear)
+					.eq("semester", effSemester)
+					.ne("id", selectionId);
+			if (tTextbookSelectionService.count(dupWrapper) > 0) {
+				return Result.error("编辑失败：该班级在" + effSchoolYear + "学年"
+						+ SemesterUtil.toLabel(effSemester) + "已选用教材《" + newTextbook.getTextbookName()
+						+ "》，请直接编辑那条记录，不要在另一条选用上改成同一本教材。");
+			}
+
+			// 1.4 先取出该选用下已有的征订记录（级联、补建、"改班级"校验都要用）
+			QueryWrapper<TSubscription> subWrapper = new QueryWrapper<>();
+			subWrapper.eq("selection_id", selectionId);
+			List<TSubscription> subList = tSubscriptionService.list(subWrapper);
+			List<String> subIdList = subList.stream().map(TSubscription::getId).collect(Collectors.toList());
+
+			// 1.5 已经生成过征订的选用不允许直接改班级（否则旧班级学生的征订会挂到新班级的选用下）
+			if (!Objects.equals(effClassId, oldSelection.getClassId()) && !subList.isEmpty()) {
+				return Result.error("编辑失败：该选用已生成" + subList.size()
+						+ "条征订记录，不能直接修改班级；请删除该选用后重新添加。");
 			}
 
 			// 2. 先保存教材选用主记录的修改
@@ -257,47 +328,101 @@ public class TTextbookSelectionController extends JeecgController<TTextbookSelec
 				return Result.error("教材选用记录编辑失败");
 			}
 			log.info("编辑教材选用记录成功，ID：{}", selectionId);
-
-			// 3. 查询该教材选用记录关联的所有征订记录（核心关联：selection_id）
-			QueryWrapper<TSubscription> subWrapper = new QueryWrapper<>();
-			subWrapper.eq("selection_id", selectionId);
-			List<TSubscription> subList = tSubscriptionService.list(subWrapper);
 			if (subList.isEmpty()) {
-				log.info("教材选用记录{}无关联的征订记录，无需级联修改", selectionId);
-				return Result.OK("编辑成功！无关联的征订/领取/账单记录需级联修改");
+				// 历史缺陷说明：教师"选错教材→再改正"时原教材的征订被去重跳过，本条选用下 0 条征订，
+				// 这里不能直接 return，必须继续往下走征订补建流程。
+				log.info("教材选用记录{}无关联的征订记录，跳过级联修改，进入征订补建流程", selectionId);
 			}
-			List<String> subIdList = subList.stream().map(TSubscription::getId).collect(Collectors.toList());
+
+			// 教材/学年/学期的变化会改变征订的唯一键（学生+教材+学年+学期），需要特殊处理
+			boolean keyChanged = !Objects.equals(effTextbookId, oldSelection.getTextbookId())
+					|| !Objects.equals(effSchoolYear, oldSelection.getSchoolYear())
+					|| !Objects.equals(effSemester, oldSemester);
+			boolean statusChanged = !Objects.equals(effStatus, oldSelection.getSelectionStatus());
+			boolean majorChanged = !Objects.equals(effMajorId, oldSelection.getMajorId());
+
+			// 公共数据只查一次，避免在征订/账单循环里反复查库
+			TMajor newMajor = tMajorService.getById(effMajorId);
+			TTextbook oldTextbook = tTextbookService.getById(oldSelection.getTextbookId());
+			String oldTextbookName = oldTextbook != null ? oldTextbook.getTextbookName() : null;
+			String newTextbookName = newTextbook != null ? newTextbook.getTextbookName() : "";
+			String newMajorName = newMajor != null ? newMajor.getMajorName() : "";
+			BigDecimal newPrice = newTextbook != null && newTextbook.getPrice() != null
+					? newTextbook.getPrice() : BigDecimal.ZERO;
+			BigDecimal newDiscount = newTextbook != null && newTextbook.getDiscount() != null
+					? newTextbook.getDiscount() : new BigDecimal("1");
+			BigDecimal newDiscountPrice = newPrice.multiply(newDiscount).setScale(2, BigDecimal.ROUND_HALF_UP);
+			String newSubscribeStatus = "1".equals(effStatus) ? "1" : "0";
+
+			// 领取记录只查一次（后面级联更新和"是否可安全删重复记录"判断都要用）
+			List<TReceive> receiveList = subIdList.isEmpty() ? new ArrayList<>()
+					: tReceiveService.list(new QueryWrapper<TReceive>().in("subscription_id", subIdList));
+			Set<String> receivedSubIds = receiveList.stream().map(TReceive::getSubscriptionId).collect(Collectors.toSet());
+
+			// 教材/学年/学期变化时，先查这些学生在新键下是否已有征订（来自其它选用记录），用于合并重复
+			Map<String, TSubscription> occupiedByStudent = new HashMap<>();
+			if (keyChanged && !subList.isEmpty()) {
+				List<String> studentIds = subList.stream().map(TSubscription::getStudentId).distinct()
+						.collect(Collectors.toList());
+				for (List<String> batch : partition(studentIds, 1000)) {
+					List<TSubscription> occupiedList = tSubscriptionService.list(new LambdaQueryWrapper<TSubscription>()
+							.in(TSubscription::getStudentId, batch)
+							.eq(TSubscription::getTextbookId, effTextbookId)
+							.eq(TSubscription::getSubscriptionYear, effSchoolYear)
+							.eq(TSubscription::getSubscriptionSemester, effSemester));
+					for (TSubscription occupied : occupiedList) {
+						if (!Objects.equals(selectionId, occupied.getSelectionId())) {
+							occupiedByStudent.putIfAbsent(occupied.getStudentId(), occupied);
+						}
+					}
+				}
+			}
 
 			// ========== 第一步：级联修改征订记录 ==========
 			List<TSubscription> updateSubList = new ArrayList<>();
+			List<String> removeSubIds = new ArrayList<>(); // 与新键下已有征订重复、且尚未征订的旧记录
 			for (TSubscription sub : subList) {
+				// 教材/学年/学期变化后，如果该学生在新键下已有另一条征订：
+				//   - 尚未征订且未领取 → 删除本条（避免一人同书同年度出现两条征订）
+				//   - 已征订/已领取 → 保留原样并告警（涉及学生已确认的数据，不自动合并）
+				if (keyChanged && occupiedByStudent.containsKey(sub.getStudentId())) {
+					if (!"1".equals(sub.getSubscribeStatus()) && !receivedSubIds.contains(sub.getId())) {
+						removeSubIds.add(sub.getId());
+						log.warn("征订记录{}（学生{}）在新教材/学年/学期下已有征订，删除重复的未征订记录",
+								sub.getId(), sub.getStudentId());
+					} else {
+						log.warn("征订记录{}（学生{}）在新教材/学年/学期下已有征订，但已征订/已领取，保留请人工核对",
+								sub.getId(), sub.getStudentId());
+					}
+					continue;
+				}
+
 				boolean needUpdateSub = false;
 				TSubscription updateSub = new TSubscription();
 				updateSub.setId(sub.getId()); // 征订记录ID
 
 				// 对比并更新：专业ID
-				if (!Objects.equals(tTextbookSelection.getMajorId(), oldSelection.getMajorId())) {
-					updateSub.setMajorId(tTextbookSelection.getMajorId());
+				if (majorChanged) {
+					updateSub.setMajorId(effMajorId);
 					needUpdateSub = true;
 				}
 				// 对比并更新：教材ID
-				if (!Objects.equals(tTextbookSelection.getTextbookId(), oldSelection.getTextbookId())) {
-					updateSub.setTextbookId(tTextbookSelection.getTextbookId());
+				if (!Objects.equals(effTextbookId, oldSelection.getTextbookId())) {
+					updateSub.setTextbookId(effTextbookId);
 					needUpdateSub = true;
 				}
 				// 对比并更新：征订学年
-				if (!Objects.equals(tTextbookSelection.getSchoolYear(), oldSelection.getSchoolYear())) {
-					updateSub.setSubscriptionYear(tTextbookSelection.getSchoolYear());
+				if (!Objects.equals(effSchoolYear, oldSelection.getSchoolYear())) {
+					updateSub.setSubscriptionYear(effSchoolYear);
 					needUpdateSub = true;
 				}
 				// 对比并更新：征订学期
-				if (!Objects.equals(tTextbookSelection.getSemester(), oldSelection.getSemester())) {
-					updateSub.setSubscriptionSemester(tTextbookSelection.getSemester());
+				if (!Objects.equals(effSemester, oldSemester)) {
+					updateSub.setSubscriptionSemester(effSemester);
 					needUpdateSub = true;
 				}
 				// 生效状态关联征订状态（生效→已征订，失效→未征订）
-				if (!Objects.equals(tTextbookSelection.getSelectionStatus(), oldSelection.getSelectionStatus())) {
-					String newSubscribeStatus = "1".equals(tTextbookSelection.getSelectionStatus()) ? "1" : "0";
+				if (statusChanged) {
 					updateSub.setSubscribeStatus(newSubscribeStatus);
 					needUpdateSub = true;
 				}
@@ -313,28 +438,41 @@ public class TTextbookSelectionController extends JeecgController<TTextbookSelec
 				tSubscriptionService.updateBatchById(updateSubList);
 				log.info("级联修改{}条征订记录", updateSubList.size());
 			}
+			// 删除重复的未征订记录（未征订 ⇒ 不会有领取/账单，删除安全）
+			if (!removeSubIds.isEmpty()) {
+				tSubscriptionService.removeByIds(removeSubIds);
+				log.info("删除{}条与新键重复的未征订记录", removeSubIds.size());
+				subList = subList.stream().filter(s -> !removeSubIds.contains(s.getId())).collect(Collectors.toList());
+				subIdList = subList.stream().map(TSubscription::getId).collect(Collectors.toList());
+				List<String> remainingSubIds = subIdList;
+				receiveList = receiveList.stream()
+						.filter(r -> remainingSubIds.contains(r.getSubscriptionId())).collect(Collectors.toList());
+			}
 
 			// ========== 第二步：级联修改个人账单记录 ==========
+			// 只有教材/学年/学期/专业/生效状态发生变化时才需要同步账单（价格、折扣都来自教材）
 			List<StudentBill> updateBillList = new ArrayList<>();
-			for (TSubscription sub : subList) {
-				// 重新查询最新的教材/专业信息（适配可能修改的教材ID/专业ID）
-				TMajor newMajor = tMajorService.getById(tTextbookSelection.getMajorId());
-				TTextbook newTextbook = tTextbookService.getById(tTextbookSelection.getTextbookId());
-
-				// 计算最新的折扣价
-				BigDecimal price = newTextbook != null ? newTextbook.getPrice() : BigDecimal.ZERO;
-				BigDecimal discount = newTextbook != null && newTextbook.getDiscount() != null
-						? newTextbook.getDiscount()
-						: new BigDecimal("1");
-				BigDecimal discountPrice = price.multiply(discount).setScale(2, BigDecimal.ROUND_HALF_UP);
-
-				// 查询该征订记录关联的账单记录
-				QueryWrapper<StudentBill> billWrapper = new QueryWrapper<>();
-				billWrapper.eq("student_id", sub.getStudentId())
-						.eq("subscription_year", oldSelection.getSchoolYear()) // 先按旧学年查
-						.eq("subscription_semester", oldSelection.getSemester()) // 先按旧学期查
-						.eq("textbook_name", tTextbookService.getById(oldSelection.getTextbookId()).getTextbookName()); // 按旧教材名称查
-				List<StudentBill> billList = tStudentBillService.list(billWrapper);
+			boolean needSyncBill = keyChanged || statusChanged || majorChanged;
+			if (needSyncBill && oldTextbookName != null && !subList.isEmpty()) {
+				// 账单表的 student_id 存的是"业务学号"，而征订表存的是学生主键，这里批量翻译一次
+				Map<String, String> studentNoMap = new HashMap<>();
+				List<String> subStudentIds = subList.stream().map(TSubscription::getStudentId)
+						.distinct().collect(Collectors.toList());
+				for (TStudent student : tStudentService.listByIds(subStudentIds)) {
+					if (student != null && oConvertUtils.isNotEmpty(student.getStudentId())) {
+						studentNoMap.put(student.getId(), student.getStudentId());
+					}
+				}
+				List<StudentBill> billList = new ArrayList<>();
+				if (!studentNoMap.isEmpty()) {
+					QueryWrapper<StudentBill> billWrapper = new QueryWrapper<>();
+					billWrapper.in("student_id", new ArrayList<>(studentNoMap.values()))
+							.eq("subscription_year", oldSelection.getSchoolYear()) // 先按旧学年查
+							.eq("subscription_semester", oldSelection.getSemester()) // 先按旧学期查
+							.eq("textbook_name", oldTextbookName); // 按旧教材名称查
+					billList = tStudentBillService.list(billWrapper);
+				}
+				log.info("编辑教材选用：按旧学年/学期/教材名称匹配到{}条个人账单待同步", billList.size());
 
 				for (StudentBill bill : billList) {
 					boolean needUpdateBill = false;
@@ -342,39 +480,36 @@ public class TTextbookSelectionController extends JeecgController<TTextbookSelec
 					updateBill.setId(bill.getId()); // 账单ID
 
 					// 对比并更新：专业名称
-					String newMajorName = newMajor != null ? newMajor.getMajorName() : "";
 					if (!Objects.equals(newMajorName, bill.getMajorName())) {
 						updateBill.setMajorName(newMajorName);
 						needUpdateBill = true;
 					}
 					// 对比并更新：教材名称
-					String newTextbookName = newTextbook != null ? newTextbook.getTextbookName() : "";
 					if (!Objects.equals(newTextbookName, bill.getTextbookName())) {
 						updateBill.setTextbookName(newTextbookName);
 						needUpdateBill = true;
 					}
 					// 对比并更新：征订学年
-					if (!Objects.equals(tTextbookSelection.getSchoolYear(), bill.getSubscriptionYear())) {
-						updateBill.setSubscriptionYear(tTextbookSelection.getSchoolYear());
+					if (!Objects.equals(effSchoolYear, bill.getSubscriptionYear())) {
+						updateBill.setSubscriptionYear(effSchoolYear);
 						needUpdateBill = true;
 					}
 					// 对比并更新：征订学期
-					if (!Objects.equals(tTextbookSelection.getSemester(), bill.getSubscriptionSemester())) {
-						updateBill.setSubscriptionSemester(tTextbookSelection.getSemester());
+					if (!Objects.equals(effSemester, bill.getSubscriptionSemester())) {
+						updateBill.setSubscriptionSemester(effSemester);
 						needUpdateBill = true;
 					}
 					// 对比并更新：教材定价
-					if (!Objects.equals(price, bill.getPrice())) {
-						updateBill.setPrice(price);
+					if (!Objects.equals(newPrice, bill.getPrice())) {
+						updateBill.setPrice(newPrice);
 						needUpdateBill = true;
 					}
 					// 对比并更新：折扣后费用
-					if (!Objects.equals(discountPrice, bill.getDiscountPrice())) {
-						updateBill.setDiscountPrice(discountPrice);
+					if (!Objects.equals(newDiscountPrice, bill.getDiscountPrice())) {
+						updateBill.setDiscountPrice(newDiscountPrice);
 						needUpdateBill = true;
 					}
 					// 对比并更新：征订状态（生效→已征订，失效→未征订）
-					String newSubscribeStatus = "1".equals(tTextbookSelection.getSelectionStatus()) ? "1" : "0";
 					if (!Objects.equals(newSubscribeStatus, bill.getSubscribeStatus())) {
 						updateBill.setSubscribeStatus(newSubscribeStatus);
 						needUpdateBill = true;
@@ -395,18 +530,14 @@ public class TTextbookSelectionController extends JeecgController<TTextbookSelec
 
 			// ========== 第三步：级联修改领取记录（可选，根据业务调整） ==========
 			List<TReceive> updateReceiveList = new ArrayList<>();
-			QueryWrapper<TReceive> receiveWrapper = new QueryWrapper<>();
-			receiveWrapper.in("subscription_id", subIdList);
-			List<TReceive> receiveList = tReceiveService.list(receiveWrapper);
-
 			for (TReceive receive : receiveList) {
 				boolean needUpdateReceive = false;
 				TReceive updateReceive = new TReceive();
 				updateReceive.setId(receive.getId()); // 领取记录ID
 
 				// 生效状态关联领取状态（生效→未领取，失效→回退为未领取）
-				if (!Objects.equals(tTextbookSelection.getSelectionStatus(), oldSelection.getSelectionStatus())) {
-					String newReceiveStatus = "1".equals(tTextbookSelection.getSelectionStatus()) ? "0" : "0";
+				if (statusChanged) {
+					String newReceiveStatus = "0";
 					updateReceive.setReceiveStatus(newReceiveStatus);
 					needUpdateReceive = true;
 				}
@@ -422,17 +553,79 @@ public class TTextbookSelectionController extends JeecgController<TTextbookSelec
 				log.info("级联修改{}条领取记录", updateReceiveList.size());
 			}
 
-			StudentBill dummyBill = new StudentBill();
-			dummyBill.setMajorName(tMajorService.getById(tTextbookSelection.getMajorId()).getMajorName());
-			dummyBill.setSubscriptionYear(tTextbookSelection.getSchoolYear());
-			dummyBill.setSubscriptionSemester(tTextbookSelection.getSemester());
+			// ========== 第四步：补建缺失的征订记录 ==========
+			// 典型场景：教师新增时选错教材（老教材已有征订被去重跳过）→ 改成正确教材；
+			// 或班级后来新增了学生。这里按最新选用信息幂等补建，已存在的不会再重复生成。
+			SubscriptionGenResult genResult = null;
+			if ("1".equals(effStatus)) {
+				genResult = generateSubscriptionFromSelection(selectionId);
+				log.info("编辑教材选用后补建征订：{}", genResult.summary());
+			} else {
+				log.info("教材选用记录{}为失效状态，跳过征订补建", selectionId);
+			}
+
 			studentAllBillSummaryController.autoSummarySubscriptionData();
 			log.info("编辑教材选用后，触发总账单重新汇总");
 
-			return Result.OK("编辑成功！已级联修改关联的征订/领取/账单记录（如有）");
+			StringBuilder resultMsg = new StringBuilder("编辑成功！");
+			resultMsg.append(subList.isEmpty() ? "原无关联的征订记录"
+					: "已级联更新关联征订" + subList.size() + "条");
+			if (genResult != null) {
+				resultMsg.append("；").append(genResult.summary());
+			}
+			return Result.OK(resultMsg.toString());
 		} catch (Exception e) {
 			log.error("编辑教材选用记录失败", e);
 			throw new RuntimeException("编辑失败：" + e.getMessage());
+		}
+	}
+
+	/**
+	 * 补生成征订记录（幂等）：已存在的征订不会重复生成，只补建缺失的学生
+	 *
+	 * <p>用于修复历史问题数据：教师新增选用时选错教材（老教材已有征订被去重跳过），
+	 * 随后改成正确教材，但编辑逻辑不会补建征订，导致该条选用下 0 条征订。</p>
+	 *
+	 * @param ids 教材选用记录ID，多个用英文逗号分隔
+	 */
+	@AutoLog(value = "教材选用表-补生成征订记录")
+	@Operation(summary = "教材选用表-补生成征订记录")
+	@RequiresPermissions("zbu:t_textbook_selection:edit")
+	@PostMapping(value = "/regenerateSubscription")
+	@Transactional(rollbackFor = Exception.class)
+	public Result<?> regenerateSubscription(@RequestParam(name = "ids", required = true) String ids) {
+		try {
+			List<String> idList = Arrays.stream(ids.split(","))
+					.map(String::trim).filter(oConvertUtils::isNotEmpty).distinct().collect(Collectors.toList());
+			if (idList.isEmpty()) {
+				return Result.error("请选择要补生成征订的教材选用记录");
+			}
+
+			int totalCreated = 0;
+			List<String> details = new ArrayList<>();
+			for (String id : idList) {
+				TTextbookSelection selection = tTextbookSelectionService.getById(id);
+				if (selection == null) {
+					details.add("选用" + id + "：记录不存在，跳过");
+					continue;
+				}
+				TTextbook textbook = oConvertUtils.isNotEmpty(selection.getTextbookId())
+						? tTextbookService.getById(selection.getTextbookId()) : null;
+				String label = textbook != null ? textbook.getTextbookName() : id;
+				SubscriptionGenResult genResult = generateSubscriptionFromSelection(id);
+				totalCreated += genResult.getCreated();
+				details.add(label + "：" + genResult.summary());
+				log.info("【补生成征订】选用ID={}，{}", id, genResult.summary());
+			}
+
+			if (totalCreated > 0) {
+				studentAllBillSummaryController.autoSummarySubscriptionData();
+				log.info("补生成征订后，触发总账单重新汇总");
+			}
+			return Result.OK("补生成完成：共新增征订" + totalCreated + "条。" + String.join("；", details));
+		} catch (Exception e) {
+			log.error("补生成征订记录失败", e);
+			throw new RuntimeException("补生成征订记录失败：" + e.getMessage());
 		}
 	}
 
@@ -1023,6 +1216,8 @@ public class TTextbookSelectionController extends JeecgController<TTextbookSelec
 				// 4. 保存数据 + 生成征订记录（根据专业/班级自动拆分）
 				List<TTextbookSelection> finalSaveList = new ArrayList<>();
 				List<String> skipMsgList = new ArrayList<>(); // 记录跳过的行及原因
+				// 本批次已组装的"学年+学期+教材+专业+班级"键，用于拦住同一份 Excel 里的重复行
+				Set<String> batchKeys = new HashSet<>();
 
 				// 为每个有效记录查找对应的原始专业输入（通过remark中存储的行号）
 				for (int idx = 0; idx < validList.size(); idx++) {
@@ -1072,15 +1267,19 @@ public class TTextbookSelectionController extends JeecgController<TTextbookSelec
 						newSelection.setCreateTime(new Date());
 						newSelection.setUpdateTime(new Date());
 
-						// 查重：学年+学期+教材+专业+班级
+						// 查重：学年+学期+教材+专业+班级（数据库 + 本批次已组装数据，避免同一份Excel里的重复行）
+						String batchKey = newSelection.getSchoolYear() + "|" + newSelection.getSemester() + "|"
+								+ newSelection.getTextbookId() + "|" + newSelection.getMajorId() + "|"
+								+ newSelection.getClassId();
 						QueryWrapper<TTextbookSelection> dupWrapper = new QueryWrapper<>();
 						dupWrapper.eq("school_year", newSelection.getSchoolYear())
 								.eq("semester", newSelection.getSemester())
 								.eq("textbook_id", newSelection.getTextbookId())
 								.eq("major_id", newSelection.getMajorId())
 								.eq("class_id", newSelection.getClassId());
-						long dupCount = tTextbookSelectionService.count(dupWrapper);
-						if (dupCount == 0) {
+						long dupCount = batchKeys.contains(batchKey) ? 0 : tTextbookSelectionService.count(dupWrapper);
+						if (!batchKeys.contains(batchKey) && dupCount == 0) {
+							batchKeys.add(batchKey);
 							finalSaveList.add(newSelection);
 						} else {
 							String dupTextbookName = selection.getTextbookId();
@@ -1092,7 +1291,9 @@ public class TTextbookSelectionController extends JeecgController<TTextbookSelec
 									"2".equals(selection.getSemester()) ? "第二学期" : selection.getSemester();
 							String dupMsg = "第" + rowNum + "行，教材「" + dupTextbookName + "」在班级「"
 									+ clazz.getClassName() + "」的" + selection.getSchoolYear()
-									+ "学年" + semesterLabel + "记录已存在，跳过导入。";
+									+ "学年" + semesterLabel
+									+ (dupCount > 0 ? "记录已存在" : "记录与Excel中的前序行重复")
+									+ "，跳过导入。";
 							skipMsgList.add(dupMsg);
 							log.info(dupMsg);
 						}
@@ -1362,14 +1563,14 @@ public class TTextbookSelectionController extends JeecgController<TTextbookSelec
 	 *
 	 * @param selectionId 教材选用记录ID
 	 */
-	private void generateSubscriptionFromSelection(String selectionId) {
-		// 1. 查询教材选用记录详情（原有逻辑，不变）
+	private SubscriptionGenResult generateSubscriptionFromSelection(String selectionId) {
+		// 1. 查询教材选用记录详情
 		TTextbookSelection selection = tTextbookSelectionService.getById(selectionId);
 		if (selection == null) {
 			throw new RuntimeException("教材选用记录不存在，ID：" + selectionId);
 		}
 
-		// 校验关键字段（原有逻辑，不变）
+		// 校验关键字段
 		if (oConvertUtils.isEmpty(selection.getClassId())) {
 			throw new RuntimeException("教材选用记录" + selectionId + "未设置班级，无法生成征订记录");
 		}
@@ -1380,51 +1581,93 @@ public class TTextbookSelectionController extends JeecgController<TTextbookSelec
 			throw new RuntimeException("教材选用记录" + selectionId + "未设置专业，无法生成征订记录");
 		}
 
-		// 2. 查询该班级下的所有学生（原有逻辑，不变）
+		// 1.1 只有"生效"的选用才生成征订，失效选用不应产生学生端可见的征订记录
+		if (!"1".equals(selection.getSelectionStatus())) {
+			log.info("教材选用记录{}为失效状态，不生成征订记录", selectionId);
+			return SubscriptionGenResult.of("该教材选用记录为失效状态，未生成征订记录");
+		}
+
+		// 2. 查询该班级下的所有有效学生
 		QueryWrapper<TStudent> studentWrapper = new QueryWrapper<>();
 		studentWrapper.eq("class_id", selection.getClassId());
 		studentWrapper.eq("status", "1"); // 只查询状态为启用的学生
 		List<TStudent> studentList = tStudentService.list(studentWrapper);
+		SubscriptionGenResult result = new SubscriptionGenResult();
+		result.setTotalStudents(studentList.size());
 		if (studentList.isEmpty()) {
-			log.warn("班级{}下无有效学生，跳过征订/领取/账单记录生成", selection.getClassId());
-			return;
+			log.warn("班级{}下无有效学生，跳过征订生成", selection.getClassId());
+			result.setMessage("该班级下暂无有效学生，未生成征订记录");
+			return result;
 		}
 
-		// 3. 批量生成征订记录（原有逻辑，不变）
-		List<TSubscription> subscriptionList = studentList.stream().map(student -> {
-					// 先判断是否已存在该学生+该教材+该学年学期的征订记录（避免重复）
-					QueryWrapper<TSubscription> existWrapper = new QueryWrapper<>();
-					existWrapper.eq("student_id", student.getId())
-							.eq("textbook_id", selection.getTextbookId())
-							.eq("subscription_year", selection.getSchoolYear())
-							.eq("subscription_semester", selection.getSemester());
-					if (tSubscriptionService.count(existWrapper) > 0) {
-						log.warn("学生{}已存在该教材的征订记录，跳过", student.getStudentId());
-						return null;
-					}
+		String year = selection.getSchoolYear();
+		String semester = SemesterUtil.normalizeCode(selection.getSemester());
 
-					// 构建征订记录
-					TSubscription subscription = new TSubscription();
-					subscription.setStudentId(student.getId()); // 征订表仍存学生主键ID（无需改）
-					subscription.setTextbookId(selection.getTextbookId()); // 教材ID
-					subscription.setSelectionId(selectionId); // 教材选用记录ID
-					subscription.setMajorId(selection.getMajorId()); // 专业ID
-					subscription.setSubscriptionYear(selection.getSchoolYear()); // 征订学年
-					subscription.setSubscriptionSemester(selection.getSemester()); // 征订学期
-					subscription.setSubscribeStatus("0"); // 征订状态：未征订
-					subscription.setRemark(""); // 备注
-					subscription.setCreateTime(new Date()); // 创建时间
-					subscription.setUpdateTime(new Date()); // 更新时间
-					return subscription;
-				}).filter(subscription -> subscription != null) // 过滤掉重复的记录
-				.collect(Collectors.toList());
+		// 3. 一次性查出这些学生已存在的征订（学生+教材+学年+学期），替代原来逐学生 count 查询
+		Set<String> existingStudentIds = new HashSet<>();
+		int existFromThisSelection = 0; // 已存在且就属于本条选用的
+		int existFromOtherSelection = 0; // 已存在但属于其它选用记录的（同班同书重复选用）
+		List<String> studentIds = studentList.stream().map(TStudent::getId).collect(Collectors.toList());
+		for (List<String> batch : partition(studentIds, 1000)) {
+			List<TSubscription> existSubs = tSubscriptionService.list(new LambdaQueryWrapper<TSubscription>()
+					.in(TSubscription::getStudentId, batch)
+					.eq(TSubscription::getTextbookId, selection.getTextbookId())
+					.eq(TSubscription::getSubscriptionYear, year)
+					.eq(TSubscription::getSubscriptionSemester, semester));
+			for (TSubscription existSub : existSubs) {
+				existingStudentIds.add(existSub.getStudentId());
+				if (Objects.equals(selectionId, existSub.getSelectionId())) {
+					existFromThisSelection++;
+				} else {
+					existFromOtherSelection++;
+				}
+			}
+		}
 
-		// 4. 批量保存征订记录 + 生成账单记录（领取记录在学生同意征订后创建）
+		// 4. 组装待插入的征订记录（同一批内也去重）
+		Date now = new Date();
+		List<TSubscription> subscriptionList = new ArrayList<>();
+		for (TStudent student : studentList) {
+			if (existingStudentIds.contains(student.getId())) {
+				result.setSkippedExist(result.getSkippedExist() + 1);
+				log.debug("学生{}已存在该教材{}学年第{}学期的征订记录，跳过", student.getStudentId(), year, semester);
+				continue;
+			}
+			existingStudentIds.add(student.getId());
+
+			TSubscription subscription = new TSubscription();
+			subscription.setStudentId(student.getId()); // 征订表仍存学生主键ID（无需改）
+			subscription.setTextbookId(selection.getTextbookId()); // 教材ID
+			subscription.setSelectionId(selectionId); // 教材选用记录ID
+			subscription.setMajorId(selection.getMajorId()); // 专业ID
+			subscription.setSubscriptionYear(year); // 征订学年
+			subscription.setSubscriptionSemester(semester); // 征订学期
+			subscription.setSubscribeStatus("0"); // 征订状态：未征订
+			subscription.setRemark(""); // 备注
+			subscription.setCreateTime(now); // 创建时间
+			subscription.setUpdateTime(now); // 更新时间
+			subscriptionList.add(subscription);
+		}
+
+		// 5. 批量保存征订记录（领取记录和个人账单在学生同意征订后创建）
 		if (!subscriptionList.isEmpty()) {
 			tSubscriptionService.saveBatch(subscriptionList);
-			log.info("为班级{}生成{}条征订记录", selection.getClassId(), subscriptionList.size());
-			log.info("领取记录和个人账单将在学生同意征订后创建");
+			log.info("为班级{}生成{}条征订记录（跳过已存在{}人）",
+					selection.getClassId(), subscriptionList.size(), result.getSkippedExist());
+		} else {
+			log.warn("班级{}的{}名学生均已存在该教材（ID={}）{}学年第{}学期的征订记录，本次新增0条",
+					selection.getClassId(), result.getTotalStudents(), selection.getTextbookId(), year, semester);
 		}
+		result.setCreated(subscriptionList.size());
+		if (result.getCreated() == 0) {
+			if (existFromOtherSelection > 0) {
+				result.setMessage("该班级已有" + existFromOtherSelection
+						+ "条同教材同年度征订（来自另一条教材选用记录），本次未新增，请检查是否存在重复选用");
+			} else if (existFromThisSelection > 0) {
+				result.setMessage("该选用的征订记录已全部生成，无需补建");
+			}
+		}
+		return result;
 	}
 
 	private void addParamEq(HttpServletRequest request, StringBuilder sql, String param, String col) {
@@ -1446,6 +1689,27 @@ public class TTextbookSelectionController extends JeecgController<TTextbookSelec
 
 	private String str(Object obj) {
 		return obj == null ? "" : obj.toString();
+	}
+
+	/**
+	 * 取第一个非空字符串（编辑接口的"新值优先、缺省取旧值"合并用）
+	 */
+	private String firstNonEmpty(String first, String second) {
+		return oConvertUtils.isNotEmpty(first) ? first : second;
+	}
+
+	/**
+	 * 列表分片，避免 IN 子句参数过多
+	 */
+	private List<List<String>> partition(List<String> source, int size) {
+		List<List<String>> result = new ArrayList<>();
+		if (source == null || source.isEmpty() || size <= 0) {
+			return result;
+		}
+		for (int i = 0; i < source.size(); i += size) {
+			result.add(source.subList(i, Math.min(i + size, source.size())));
+		}
+		return result;
 	}
 
 }

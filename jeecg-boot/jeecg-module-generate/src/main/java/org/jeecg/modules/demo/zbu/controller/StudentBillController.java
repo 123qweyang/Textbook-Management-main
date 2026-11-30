@@ -17,6 +17,8 @@ import org.jeecg.common.system.query.QueryRuleEnum;
 import org.jeecg.common.system.vo.LoginUser;
 import org.jeecg.common.util.oConvertUtils;
 import org.jeecg.modules.demo.zbu.entity.*;
+import org.jeecg.modules.demo.zbu.vo.StudentBillQuery;
+import org.jeecg.modules.demo.zbu.vo.StudentBillRowVO;
 import org.jeecg.modules.demo.zbu.vo.StudentBillSummaryExport;
 import org.jeecg.modules.demo.zbu.service.*;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -67,6 +69,23 @@ import org.apache.shiro.authz.annotation.RequiresPermissions;
 public class StudentBillController extends JeecgController<StudentBill, IStudentBillService> {
 	private static final String ADMIN_ROLE_CODE = "admin";
 	private static final String COUNSELOR_ROLE_CODE = "counselor";
+
+	/** 排序字段白名单：前端 column -> 数据库列（防注入） */
+	private static final Map<String, String> SORT_COLUMN_MAP = Map.ofEntries(
+			Map.entry("studentNo", "sb.student_id"),
+			Map.entry("studentId", "sb.student_id"),
+			Map.entry("className", "sb.class_name"),
+			Map.entry("majorName", "sb.major_name"),
+			Map.entry("textbookName", "sb.textbook_name"),
+			Map.entry("isbn", "sb.textbook_name"),
+			Map.entry("subscriptionYear", "sb.subscription_year"),
+			Map.entry("subscriptionSemester", "sb.subscription_semester"),
+			Map.entry("price", "sb.price"),
+			Map.entry("discountPrice", "sb.discount_price"),
+			Map.entry("subscribeStatus", "sb.subscribe_status"),
+			Map.entry("receiveStatus", "sb.receive_status"),
+			Map.entry("createTime", "sb.create_time"),
+			Map.entry("updateTime", "sb.update_time"));
 
 	@Autowired
 	private IStudentBillService studentBillService;
@@ -318,77 +337,34 @@ public class StudentBillController extends JeecgController<StudentBill, IStudent
 			@RequestParam(name = "schoolYear", required = false) String schoolYear,
 			@RequestParam(name = "semester", required = false) String semester,
 			@RequestParam(name = "pageNo", defaultValue = "1") Integer pageNo,
-			@RequestParam(name = "pageSize", defaultValue = "10") Integer pageSize) {
+			@RequestParam(name = "pageSize", defaultValue = "10") Integer pageSize,
+			HttpServletRequest req) {
 
-		// 构建基础SQL（使用汇总视图）
-		String baseSql = "SELECT * FROM v_student_bill_summary WHERE 1=1";
-		String countSql = "SELECT COUNT(*) FROM v_student_bill_summary WHERE 1=1";
+		StudentBillQuery q = buildQuery(req, true);
 
 		// 辅导员角色过滤：只显示自己管理班级的学生
 		LoginUser loginUser = (LoginUser) SecurityUtils.getSubject().getPrincipal();
-		if (loginUser != null) {
-			String userRoleType = getUserRoleType(loginUser.getId());
-			if (COUNSELOR_ROLE_CODE.equals(userRoleType)) {
-				List<String> studentIds = getCounselorStudentIds(loginUser.getId());
-				if (!studentIds.isEmpty()) {
-					String studentIdInClause = studentIds.stream()
-							.map(id -> "'" + id + "'")
-							.collect(Collectors.joining(","));
-					baseSql += " AND studentId IN (" + studentIdInClause + ")";
-					countSql += " AND studentId IN (" + studentIdInClause + ")";
-				} else {
-					baseSql += " AND 1=0";
-					countSql += " AND 1=0";
-				}
+		if (loginUser != null && COUNSELOR_ROLE_CODE.equals(getUserRoleType(loginUser.getId()))) {
+			List<String> studentIds = getCounselorStudentIds(loginUser.getId());
+			q.setStudentIdIn(studentIds);
+			if (studentIds.isEmpty()) {
+				Map<String, Object> empty = new HashMap<>();
+				empty.put("records", Collections.emptyList());
+				empty.put("total", 0);
+				empty.put("size", pageSize);
+				empty.put("current", pageNo);
+				empty.put("pages", 0);
+				empty.put("summary", Collections.singletonMap("totalDiscountPrice", BigDecimal.ZERO));
+				return Result.OK(empty);
 			}
 		}
 
-		// 添加查询条件
-		if (oConvertUtils.isNotEmpty(studentNo)) {
-			baseSql += " AND studentNo LIKE '%" + studentNo + "%'";
-			countSql += " AND studentNo LIKE '%" + studentNo + "%'";
-		}
-		if (oConvertUtils.isNotEmpty(studentName)) {
-			baseSql += " AND studentName LIKE '%" + studentName + "%'";
-			countSql += " AND studentName LIKE '%" + studentName + "%'";
-		}
-		if (oConvertUtils.isNotEmpty(collegeName)) {
-			baseSql += " AND collegeName LIKE '%" + collegeName + "%'";
-			countSql += " AND collegeName LIKE '%" + collegeName + "%'";
-		}
-		if (oConvertUtils.isNotEmpty(majorName)) {
-			baseSql += " AND majorName LIKE '%" + majorName + "%'";
-			countSql += " AND majorName LIKE '%" + majorName + "%'";
-		}
-		if (oConvertUtils.isNotEmpty(className)) {
-			baseSql += " AND className LIKE '%" + className + "%'";
-			countSql += " AND className LIKE '%" + className + "%'";
-		}
-		if (oConvertUtils.isNotEmpty(schoolYear)) {
-			baseSql += " AND schoolYear = '" + schoolYear + "'";
-			countSql += " AND schoolYear = '" + schoolYear + "'";
-		}
-		if (oConvertUtils.isNotEmpty(semester)) {
-			baseSql += " AND semester = '" + semester + "'";
-			countSql += " AND semester = '" + semester + "'";
-		}
+		Page<Map<String, Object>> page = new Page<>(pageNo, pageSize);
+		IPage<Map<String, Object>> pageList = studentBillService.pageSummary(page, q);
 
-		// 添加排序
-		baseSql += " ORDER BY studentId, schoolYear DESC, semester";
-
-		// 添加分页
-		int offset = (pageNo - 1) * pageSize;
-		baseSql += " LIMIT " + offset + ", " + pageSize;
-
-		log.info("【账单汇总】执行SQL：{}", baseSql);
-
-		// 执行查询
-		List<Map<String, Object>> records = jdbcTemplate.queryForList(baseSql);
-
-		// 转换字典值
-		for (Map<String, Object> record : records) {
-			// 转换学期
-			String sem = (String) record.get("semester");
+		// 学期字典值转换（保留原有展示：1->第一学期 / 2->第二学期）
+		for (Map<String, Object> record : pageList.getRecords()) {
+			Object sem = record.get("semester");
 			if ("1".equals(sem)) {
 				record.put("semester", "第一学期");
 			} else if ("2".equals(sem)) {
@@ -396,18 +372,20 @@ public class StudentBillController extends JeecgController<StudentBill, IStudent
 			}
 		}
 
-		// 获取总数
-		int total = jdbcTemplate.queryForObject(countSql, Integer.class);
+		BigDecimal totalPrice = studentBillService.sumSummaryPrice(q);
 
-		// 构建分页结果
+		Map<String, Object> summary = new HashMap<>();
+		summary.put("totalDiscountPrice", totalPrice);
+
 		Map<String, Object> result = new HashMap<>();
-		result.put("records", records);
-		result.put("total", total);
-		result.put("size", pageSize);
-		result.put("current", pageNo);
-		result.put("pages", (total + pageSize - 1) / pageSize);
+		result.put("records", pageList.getRecords());
+		result.put("total", pageList.getTotal());
+		result.put("size", pageList.getSize());
+		result.put("current", pageList.getCurrent());
+		result.put("pages", pageList.getPages());
+		result.put("summary", summary);
 
-		log.info("【账单汇总】查询结果总数：{}", total);
+		log.info("【账单汇总】总数：{}，合计：{}", pageList.getTotal(), totalPrice);
 		return Result.OK(result);
 	}
 
@@ -538,7 +516,6 @@ public class StudentBillController extends JeecgController<StudentBill, IStudent
 
 	/**
 	 *
-	 * @param studentBill
 	 * @param pageNo
 	 * @param pageSize
 	 * @param req
@@ -552,175 +529,65 @@ public class StudentBillController extends JeecgController<StudentBill, IStudent
 								   @RequestParam(name = "pageSize", defaultValue = "10") Integer pageSize,
 								   HttpServletRequest req) {
 
-		// 处理className参数（班级名称在t_student表中，需要用子查询）
-		String className = req.getParameter("className");
-		Map<String, String[]> paramMap = new HashMap<>(req.getParameterMap());
-		if (className != null && !className.isEmpty()) {
-			paramMap.remove("className");
-		}
-
-		// 提取排序参数并移除，避免QueryGenerator报错
-		String column = req.getParameter("column");
-		String order = req.getParameter("order");
-		paramMap.remove("column");
-		paramMap.remove("order");
-
-		// 提取征订学年参数，从paramMap中移除（手动处理，避免QueryGenerator用LIKE）
-		String subscriptionYear = req.getParameter("subscriptionYear");
-		paramMap.remove("subscriptionYear");
-
-		QueryWrapper<StudentBill> queryWrapper = QueryGenerator.initQueryWrapper(studentBill, paramMap);
-
-		// 手动添加征订学年精确匹配
-		if (oConvertUtils.isNotEmpty(subscriptionYear)) {
-			queryWrapper.eq("subscription_year", subscriptionYear);
-		}
-
-		// 手动处理排序（因为有些字段不在student_bill表中，需要通过关联查询）
-		Map<String, String> columnMapping = new HashMap<>();
-		columnMapping.put("studentNo", "student_id");
-		columnMapping.put("studentId", "student_id");
-		columnMapping.put("className", "student_id");
-		columnMapping.put("majorName", "major_name");
-		columnMapping.put("textbookName", "textbook_name");
-		columnMapping.put("isbn", "textbook_name");
-		columnMapping.put("subscriptionYear", "subscription_year");
-		columnMapping.put("subscriptionSemester", "subscription_semester");
-		columnMapping.put("price", "price");
-		columnMapping.put("discountPrice", "discount_price");
-		columnMapping.put("subscribeStatus", "subscribe_status");
-		columnMapping.put("receiveStatus", "receive_status");
-		columnMapping.put("remark", "remark");
-		columnMapping.put("createTime", "create_time");
-		columnMapping.put("updateTime", "update_time");
-
-		if (oConvertUtils.isNotEmpty(column) && columnMapping.containsKey(column)) {
-			String dbColumn = columnMapping.get(column);
-			String orderUpper = oConvertUtils.isNotEmpty(order) ? order.toUpperCase() : "DESC";
-			if ("ASC".equals(orderUpper)) {
-				queryWrapper.orderByAsc(dbColumn);
-			} else {
-				queryWrapper.orderByDesc(dbColumn);
-			}
-		} else {
-			queryWrapper.orderByDesc("create_time");
-		}
-
-		// 如果有班级名称搜索条件，添加子查询
-		if (className != null && !className.isEmpty()) {
-			queryWrapper.inSql("student_id",
-					"SELECT student_id FROM t_student WHERE class_id IN (SELECT id FROM t_class WHERE class_name LIKE '%"
-							+ className + "%')");
-		}
-
-		// 1. 获取当前登录用户
 		LoginUser loginUser = (LoginUser) SecurityUtils.getSubject().getPrincipal();
-		String username = loginUser.getUsername();
-		log.info("【账单列表】登录用户名：{}，是否管理员：{}", username, "admin".equals(username) || "sysadmin".equals(username));
+		boolean isAdmin = isAdminUser(loginUser);
 
-		// 2. 判断是否是管理员
-		boolean isAdmin = "admin".equals(username) || "sysadmin".equals(username);
+		StudentBillQuery q = buildQuery(req, false);
 
-		// 3. 非管理员（学生）：强制过滤
 		if (!isAdmin) {
-			queryWrapper.clear();
-			queryWrapper.eq("student_id", username);
-			if (oConvertUtils.isNotEmpty(subscriptionYear)) {
-				queryWrapper.eq("subscription_year", subscriptionYear);
-			}
-			queryWrapper.orderByDesc("create_time");
-			log.info("【账单列表】学生端过滤条件：student_id = {}, subscriptionYear = {}", username, subscriptionYear);
+			// 学生端自助视图：仅看本人；保留学年/学期/教材过滤，其余前端条件忽略（与既有可见结果保持一致）
+			q.setStudentIdEquals(loginUser.getUsername());
+			q.setCollegeName(null);
+			q.setMajorName(null);
+			q.setClassName(null);
+			q.setStudentName(null);
+			q.setIsbn(null);
+			q.setSubscribeStatusList(null);
+			q.setReceiveStatusList(null);
+			q.setSortColumn("sb.create_time");
+			q.setSortOrder("DESC");
 		}
 
-		Page<StudentBill> page = new Page<StudentBill>(pageNo, pageSize);
-		IPage<StudentBill> pageList = studentBillService.page(page, queryWrapper);
+		Page<StudentBillRowVO> page = new Page<>(pageNo, pageSize);
+		IPage<StudentBillRowVO> pageList = studentBillService.pageBill(page, q);
 
-		// 4. 为每条记录查询ISBN和班级名称
-		List<Map<String, Object>> recordsWithIsbn = new ArrayList<>();
-		for (StudentBill bill : pageList.getRecords()) {
-			Map<String, Object> recordMap = new HashMap<>();
-			recordMap.put("id", bill.getId());
-			recordMap.put("studentId", bill.getStudentId());
-			recordMap.put("studentNo", bill.getStudentId());
-			recordMap.put("className", bill.getClassName());
-			recordMap.put("collegeName", bill.getCollegeName());
-			recordMap.put("majorName", bill.getMajorName());
-			recordMap.put("subscriptionYear", bill.getSubscriptionYear());
-			recordMap.put("subscriptionSemester", bill.getSubscriptionSemester());
-			recordMap.put("textbookName", bill.getTextbookName());
-			recordMap.put("isbn", bill.getIsbn() != null ? bill.getIsbn() : "");
-			if (oConvertUtils.isEmpty(bill.getIsbn()) && oConvertUtils.isNotEmpty(bill.getTextbookName())) {
-					try {
-						TTextbook textbook = tTextbookService.lambdaQuery()
-								.eq(TTextbook::getTextbookName, bill.getTextbookName())
-								.last("LIMIT 1").one();
-						if (textbook != null && oConvertUtils.isNotEmpty(textbook.getIsbn())) {
-							recordMap.put("isbn", textbook.getIsbn());
-						}
-					} catch (Exception e) {
-						log.warn("补填ISBN失败：{}", e.getMessage());
-					}
-				}
-			recordMap.put("price", bill.getPrice());
-			recordMap.put("discountPrice", bill.getDiscountPrice());
-			// 归一化状态显示（兼容字典码和中文文本两种存储格式）
-			String subStatus = bill.getSubscribeStatus();
-			recordMap.put("subscribeStatus", ("1".equals(subStatus) || "已征订".equals(subStatus)) ? "已征订" : "未征订");
-			String recStatus = bill.getReceiveStatus();
-			recordMap.put("receiveStatus", ("1".equals(recStatus) || "已领取".equals(recStatus)) ? "已领取" : "未领取");
-			recordMap.put("remark", bill.getRemark());
-			recordMap.put("createTime", bill.getCreateTime());
-			recordMap.put("updateTime", bill.getUpdateTime());
-
-			// 填充学生姓名
-			String studentId = bill.getStudentId();
-			String studentName = "未知姓名";
-			if (oConvertUtils.isNotEmpty(studentId)) {
-				try {
-					TStudent student = tStudentService.lambdaQuery()
-							.eq(TStudent::getStudentId, studentId)
-							.one();
-					if (student != null) {
-						studentName = student.getStudentName();
-					}
-				} catch (Exception e) {
-					log.warn("查询学生姓名失败：{}", e.getMessage());
-				}
-			}
-			recordMap.put("studentName", studentName);
-
-			// 学院名称从账单已存的 major_name 推导（保持历史数据不变）
-			String collegeName = bill.getCollegeName();
-			if (oConvertUtils.isEmpty(collegeName) && oConvertUtils.isNotEmpty(bill.getMajorName())) {
-				try {
-					String collegeSql = "SELECT cl.college_name FROM t_major m "
-							+ "LEFT JOIN t_college cl ON m.college_id = cl.id "
-							+ "WHERE m.major_name = ? LIMIT 1";
-					String cn = jdbcTemplate.queryForObject(collegeSql, String.class, bill.getMajorName());
-					if (oConvertUtils.isNotEmpty(cn)) {
-						collegeName = cn;
-					}
-				} catch (Exception e) {
-					log.warn("查询学院名称失败：{}", e.getMessage());
-				}
-			}
-			recordMap.put("collegeName", collegeName != null ? collegeName : "");
-			// 班级名称使用账单中已存的值
-			recordMap.put("className", bill.getClassName() != null ? bill.getClassName() : "");
-			
-			recordsWithIsbn.add(recordMap);
+		// 状态归一化显示（与改造前 /list 输出保持一致）
+		for (StudentBillRowVO r : pageList.getRecords()) {
+			String s = r.getSubscribeStatus();
+			r.setSubscribeStatus(("1".equals(s) || "已征订".equals(s)) ? "已征订" : "未征订");
+			String c = r.getReceiveStatus();
+			r.setReceiveStatus(("1".equals(c) || "已领取".equals(c)) ? "已领取" : "未领取");
 		}
 
-		// 5. 构建分页结果
+		BigDecimal totalPrice = isAdmin ? studentBillService.sumBillPrice(q) : BigDecimal.ZERO;
+
+		Map<String, Object> summary = new HashMap<>();
+		summary.put("totalDiscountPrice", totalPrice);
+
 		Map<String, Object> result = new HashMap<>();
-		result.put("records", recordsWithIsbn);
+		result.put("records", pageList.getRecords());
 		result.put("total", pageList.getTotal());
 		result.put("size", pageList.getSize());
 		result.put("current", pageList.getCurrent());
 		result.put("pages", pageList.getPages());
+		result.put("summary", summary);
 
-		log.info("【账单列表】查询结果总数：{}", pageList.getTotal());
+		log.info("【账单列表】总数：{}，合计：{}", pageList.getTotal(), totalPrice);
 		return Result.OK(result);
+	}
+
+	/**
+	 * 当前过滤条件下的全部账单ID（跨页全选，轻量）
+	 */
+	@Operation(summary = "个人账单-当前条件全部ID（跨页全选）")
+	@GetMapping(value = "/listIds")
+	public Result<List<String>> queryListIds(HttpServletRequest req) {
+		LoginUser loginUser = (LoginUser) SecurityUtils.getSubject().getPrincipal();
+		if (!isAdminUser(loginUser)) {
+			return Result.OK(Collections.emptyList());
+		}
+		StudentBillQuery q = buildQuery(req, false);
+		return Result.OK(studentBillService.listBillIds(q));
 	}
 
 	/**
@@ -877,7 +744,7 @@ public class StudentBillController extends JeecgController<StudentBill, IStudent
 			long startTime = System.currentTimeMillis();
 			LoginUser loginUser = (LoginUser) SecurityUtils.getSubject().getPrincipal();
 			String username = loginUser != null ? loginUser.getUsername() : "";
-			boolean isAdmin = "admin".equals(username) || "sysadmin".equals(username);
+			boolean isAdmin = isAdminUser(loginUser);
 
 			// 1. 构建筛选条件（JOIN 拿学生姓名和ISBN，无 N+1）
 			StringBuilder filterSql = new StringBuilder();
@@ -1023,7 +890,7 @@ public class StudentBillController extends JeecgController<StudentBill, IStudent
 			// 3. 权限控制：学生只能改自己的，管理员可改所有
 			LoginUser loginUser = (LoginUser) SecurityUtils.getSubject().getPrincipal();
 			String username = loginUser.getUsername();
-			boolean isAdmin = "admin".equals(username) || "sysadmin".equals(username);
+			boolean isAdmin = isAdminUser(loginUser);
 
 			// 4. 构建更新条件
 			QueryWrapper<StudentBill> updateWrapper = new QueryWrapper<>();
@@ -1048,6 +915,47 @@ public class StudentBillController extends JeecgController<StudentBill, IStudent
 			log.error("批量修改领取状态异常", e);
 			return Result.error("领取状态修改失败：" + e.getMessage());
 		}
+	}
+
+	/**
+	 * 状态值归一化：把「字典码 or 中文」统一成候选值集合，兼容两种存量格式
+	 */
+	private List<String> normalizeStatus(String val, String yesText, String noText) {
+		if (oConvertUtils.isEmpty(val)) {
+			return null;
+		}
+		String v = val.trim();
+		if ("1".equals(v) || yesText.equals(v)) {
+			return Arrays.asList("1", yesText);
+		}
+		if ("0".equals(v) || noText.equals(v)) {
+			return Arrays.asList("0", noText);
+		}
+		return Collections.singletonList(v);
+	}
+
+	/**
+	 * 组装列表/汇总通用查询条件
+	 *
+	 * @param summaryMode true=汇总页（学年/学期来自 schoolYear/semester），false=列表页（subscriptionYear/subscriptionSemester）
+	 */
+	private StudentBillQuery buildQuery(HttpServletRequest req, boolean summaryMode) {
+		StudentBillQuery q = new StudentBillQuery();
+		q.setStudentNo(summaryMode ? req.getParameter("studentNo") : req.getParameter("studentId"));
+		q.setStudentName(req.getParameter("studentName"));
+		q.setCollegeName(req.getParameter("collegeName"));
+		q.setMajorName(req.getParameter("majorName"));
+		q.setClassName(req.getParameter("className"));
+		q.setTextbookName(req.getParameter("textbookName"));
+		q.setIsbn(req.getParameter("isbn"));
+		q.setYear(summaryMode ? req.getParameter("schoolYear") : req.getParameter("subscriptionYear"));
+		q.setSemester(summaryMode ? req.getParameter("semester") : req.getParameter("subscriptionSemester"));
+		q.setSubscribeStatusList(normalizeStatus(req.getParameter("subscribeStatus"), "已征订", "未征订"));
+		q.setReceiveStatusList(normalizeStatus(req.getParameter("receiveStatus"), "已领取", "未领取"));
+		String column = req.getParameter("column");
+		q.setSortColumn(SORT_COLUMN_MAP.getOrDefault(column, "sb.create_time"));
+		q.setSortOrder("asc".equalsIgnoreCase(req.getParameter("order")) ? "ASC" : "DESC");
+		return q;
 	}
 
 	private String getUserRoleType(String userId) {
@@ -1129,6 +1037,27 @@ public class StudentBillController extends JeecgController<StudentBill, IStudent
 
 	private String str(Object obj) {
 		return obj == null ? "" : obj.toString();
+	}
+
+	/**
+	 * 判断当前登录用户是否为管理员
+	 * 优先按角色码判断（兼容自建的管理员角色），用户名兜底
+	 * 与账单汇总接口的判断口径保持一致
+	 */
+	private boolean isAdminUser(LoginUser loginUser) {
+		if (loginUser == null) {
+			return false;
+		}
+		String roleCodeStr = loginUser.getRoleCode();
+		if (oConvertUtils.isNotEmpty(roleCodeStr)) {
+			for (String code : roleCodeStr.split(",")) {
+				if ("admin".equals(code.trim())) {
+					return true;
+				}
+			}
+		}
+		String username = loginUser.getUsername();
+		return "admin".equals(username) || "sysadmin".equals(username);
 	}
 
 }
